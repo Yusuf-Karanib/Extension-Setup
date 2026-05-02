@@ -23,15 +23,21 @@ pnpm workspace monorepo using TypeScript. Contains a Chrome Extension (Manifest 
 - **Target**: Chrome Extension Manifest V3
 - **Permissions**: `storage`, `activeTab`, `scripting`
 - **Entry points**:
-  - `popup.html` + `src/main.tsx` → popup UI (Universal Vault — 4-tab profile form)
+  - `popup.html` + `src/main.tsx` → popup UI (Universal Vault — 4-tab profile form + PDF importer)
   - `dashboard.html` + `src/dashboard-entry.tsx` → full-page Application Tracker (Kanban)
   - `src/content.ts` → content script (IIFE bundle, autofill on any web form)
 - **manifest.json**: lives in `public/` and is copied to `dist/` on build
 - **Build output**: `dist/` — load this folder as an unpacked Chrome Extension
+- **Shared modules**:
+  - `src/lib/vault.ts` — vault types, storage helpers (`loadFromStorage`/`saveToStorage`/`watchStorage`), and `mergeParsedIntoVault` merger
+  - `src/lib/pdf.ts` — pdf.js text extraction (lazy-loaded by DocumentParser to keep popup bundle small)
+  - `src/lib/vault-parser.ts` — calls the Supabase Edge Function `parse-document`
+  - `src/components/DocumentParser.tsx` — drag-drop PDF importer mounted in the popup
 - **External services**:
-  - Supabase (via `src/lib/supabase.ts`) — reads from `applications` table for the tracker
+  - Supabase (via `src/lib/supabase.ts`) — reads from `applications` table for the tracker, invokes `parse-document` Edge Function for PDF import
   - Required env vars: `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY` (baked into build at compile time, must rebuild after changing)
   - Expected `applications` schema: `id`, `company_name`, `domain` (`Job` | `Rental` | `Startup` | `Freelance`), `status` (`Draft` | `Applied` | `Interview/Negotiation` | `Rejected`), `date_applied`, optional `notes`, `url`, `created_at`
+  - Reference Edge Function lives at `supabase/functions/parse-document/index.ts` — deploy with `supabase functions deploy parse-document` (keep JWT verification ON; the supabase-js client auto-attaches the anon key) and set `OPENAI_API_KEY` as a Supabase project secret
 
 ## Key Commands
 
