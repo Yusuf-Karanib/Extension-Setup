@@ -1,120 +1,17 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-
-type TabId = "jobs" | "rentals" | "startups" | "freelance";
-
-interface JobsData {
-  fullName: string;
-  email: string;
-  resumeLink: string;
-  linkedinUrl: string;
-  portfolioUrl: string;
-  targetSalary: string;
-  yearsExperience: string;
-  preferredLocations: string;
-  skills: string;
-  workAuthorization: string;
-}
-
-interface RentalsData {
-  fullName: string;
-  email: string;
-  phone: string;
-  annualIncome: string;
-  creditScore: string;
-  employmentStatus: string;
-  currentEmployer: string;
-  moveInDate: string;
-  preferredCity: string;
-  hasPets: string;
-  petDetails: string;
-}
-
-interface StartupsData {
-  founderName: string;
-  email: string;
-  companyName: string;
-  oneLiner: string;
-  industry: string;
-  stage: string;
-  mrr: string;
-  arr: string;
-  teamSize: string;
-  pitchDeckUrl: string;
-  websiteUrl: string;
-}
-
-interface FreelanceData {
-  fullName: string;
-  email: string;
-  primaryService: string;
-  hourlyRate: string;
-  weeklyAvailability: string;
-  yearsExperience: string;
-  portfolioUrl: string;
-  preferredProjects: string;
-  timezone: string;
-}
-
-interface VaultData {
-  jobs: JobsData;
-  rentals: RentalsData;
-  startups: StartupsData;
-  freelance: FreelanceData;
-}
-
-const STORAGE_KEY = "universal_vault_data";
-
-const DEFAULT_DATA: VaultData = {
-  jobs: {
-    fullName: "",
-    email: "",
-    resumeLink: "",
-    linkedinUrl: "",
-    portfolioUrl: "",
-    targetSalary: "",
-    yearsExperience: "",
-    preferredLocations: "",
-    skills: "",
-    workAuthorization: "",
-  },
-  rentals: {
-    fullName: "",
-    email: "",
-    phone: "",
-    annualIncome: "",
-    creditScore: "",
-    employmentStatus: "",
-    currentEmployer: "",
-    moveInDate: "",
-    preferredCity: "",
-    hasPets: "no",
-    petDetails: "",
-  },
-  startups: {
-    founderName: "",
-    email: "",
-    companyName: "",
-    oneLiner: "",
-    industry: "",
-    stage: "",
-    mrr: "",
-    arr: "",
-    teamSize: "",
-    pitchDeckUrl: "",
-    websiteUrl: "",
-  },
-  freelance: {
-    fullName: "",
-    email: "",
-    primaryService: "",
-    hourlyRate: "",
-    weeklyAvailability: "",
-    yearsExperience: "",
-    portfolioUrl: "",
-    preferredProjects: "",
-    timezone: "",
-  },
-};
+import DocumentParser from "./components/DocumentParser";
+import {
+  DEFAULT_DATA,
+  loadFromStorage,
+  saveToStorage,
+  watchStorage,
+  type FreelanceData,
+  type JobsData,
+  type RentalsData,
+  type StartupsData,
+  type TabId,
+  type VaultData,
+} from "./lib/vault";
 
 const TABS: { id: TabId; label: string; icon: ReactNode }[] = [
   {
@@ -155,54 +52,12 @@ const TABS: { id: TabId; label: string; icon: ReactNode }[] = [
   },
 ];
 
-function loadFromStorage(): Promise<VaultData> {
-  return new Promise((resolve) => {
-    if (typeof chrome === "undefined" || !chrome.storage?.local) {
-      try {
-        const raw = localStorage.getItem(STORAGE_KEY);
-        const parsed = raw ? JSON.parse(raw) : {};
-        resolve(mergeWithDefaults(parsed));
-      } catch {
-        resolve(DEFAULT_DATA);
-      }
-      return;
-    }
-    chrome.storage.local.get([STORAGE_KEY], (result) => {
-      resolve(mergeWithDefaults(result[STORAGE_KEY] ?? {}));
-    });
-  });
-}
-
-function saveToStorage(data: VaultData): Promise<void> {
-  return new Promise((resolve) => {
-    if (typeof chrome === "undefined" || !chrome.storage?.local) {
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-      } catch {
-        // ignore
-      }
-      resolve();
-      return;
-    }
-    chrome.storage.local.set({ [STORAGE_KEY]: data }, () => resolve());
-  });
-}
-
 function openDashboard(): void {
   if (typeof chrome !== "undefined" && chrome.tabs?.create && chrome.runtime?.getURL) {
     chrome.tabs.create({ url: chrome.runtime.getURL("dashboard.html") });
     return;
   }
   window.open("/dashboard.html", "_blank", "noopener,noreferrer");
-}
-
-function mergeWithDefaults(stored: Partial<VaultData>): VaultData {
-  return {
-    jobs: { ...DEFAULT_DATA.jobs, ...(stored.jobs ?? {}) },
-    rentals: { ...DEFAULT_DATA.rentals, ...(stored.rentals ?? {}) },
-    startups: { ...DEFAULT_DATA.startups, ...(stored.startups ?? {}) },
-    freelance: { ...DEFAULT_DATA.freelance, ...(stored.freelance ?? {}) },
-  };
 }
 
 export default function Popup() {
@@ -212,6 +67,7 @@ export default function Popup() {
   const [saveStatus, setSaveStatus] = useState<"idle" | "saving" | "saved">("idle");
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const statusTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const skipNextSave = useRef(false);
 
   useEffect(() => {
     loadFromStorage().then((stored) => {
@@ -220,8 +76,22 @@ export default function Popup() {
     });
   }, []);
 
+  // React to external storage updates (e.g. DocumentParser writing parsed PDF
+  // data, or the content script saving from another tab). We mark the next
+  // local-data effect as "skip" so we don't echo the change back to storage.
+  useEffect(() => {
+    return watchStorage((next) => {
+      skipNextSave.current = true;
+      setData(next);
+    });
+  }, []);
+
   useEffect(() => {
     if (!loaded) return;
+    if (skipNextSave.current) {
+      skipNextSave.current = false;
+      return;
+    }
     setSaveStatus("saving");
     if (saveTimer.current) clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(async () => {
@@ -294,7 +164,12 @@ export default function Popup() {
         })}
       </nav>
 
-      <div className="flex-1 overflow-y-auto p-4 max-h-[440px]">
+      <div className="flex-1 overflow-y-auto p-4 max-h-[440px] space-y-3">
+        <DocumentParser
+          currentData={data}
+          onApply={(merged) => setData(merged)}
+          defaultHint={activeTab}
+        />
         {activeTab === "jobs" && (
           <JobsForm data={data.jobs} onChange={(field, value) => updateField("jobs", field, value)} />
         )}
@@ -310,7 +185,7 @@ export default function Popup() {
       </div>
 
       <footer className="px-4 py-2 border-t border-gray-100 bg-gray-50 text-[11px] text-gray-400 text-center">
-        Auto-saved to your browser. Never sent anywhere.
+        Profile data stays in your browser. PDF imports use your Supabase AI parser.
       </footer>
     </div>
   );
