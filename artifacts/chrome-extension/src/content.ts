@@ -1,3 +1,19 @@
+import type { ScrapedPage, PageCategory } from "@/lib/page-analysis";
+import {
+  extractIncomeMultiple,
+  extractMinCredit,
+  extractNoVisaSponsorship,
+  extractPetsAllowed,
+  extractRemote,
+  extractRent,
+  extractRequiresUSAuth,
+  extractSalary,
+  extractSkills,
+  extractVcCheckSize,
+  extractVcStages,
+  extractYearsRequired,
+} from "@/lib/page-analysis";
+
 (() => {
   const STORAGE_KEY = "universal_vault_data";
   const PROCESSED_ATTR = "data-uv-processed";
@@ -1138,5 +1154,133 @@
     document.addEventListener("DOMContentLoaded", init, { once: true });
   } else {
     init();
+  }
+
+  // -------------------------------------------------------------------------
+  // Page analyzer — scrapes the current listing and answers ANALYZE_PAGE
+  // requests from the popup.
+  // -------------------------------------------------------------------------
+
+  function detectCategory(text: string): PageCategory {
+    const host = location.hostname;
+    const lowerText = text.toLowerCase();
+
+    if (
+      /(greenhouse|lever\.co|ashbyhq|workday|jobvite|smartrecruiters|indeed|linkedin\.com\/jobs|glassdoor|wellfound|angel\.co)/.test(
+        host,
+      )
+    ) {
+      return "jobs";
+    }
+    if (
+      /(zillow|apartments\.com|redfin|streeteasy|trulia|hotpads|rent\.com|realtor\.com|padmapper)/.test(
+        host,
+      )
+    ) {
+      return "rentals";
+    }
+
+    const jobScore =
+      Number(/\bresponsibilities\b/.test(lowerText)) +
+      Number(/\bqualifications\b/.test(lowerText)) +
+      Number(/\brequirements\b/.test(lowerText)) +
+      Number(/\babout\s+the\s+role\b/.test(lowerText)) +
+      Number(/\byears?\s+of\s+experience\b/.test(lowerText));
+    const rentScore =
+      Number(/\$[\d,]+\s*\/\s*(?:mo|month)\b/i.test(lowerText)) +
+      Number(/\b(?:bed|bath|sqft|sq\.\s*ft)\b/.test(lowerText)) +
+      Number(/\blease\b/.test(lowerText)) +
+      Number(/\bsecurity\s+deposit\b/.test(lowerText));
+    const vcScore =
+      Number(/\bportfolio\b/.test(lowerText)) +
+      Number(/\bcheck\s+size\b/.test(lowerText)) +
+      Number(/\b(?:pre[\s-]?seed|seed|series\s*[ab])\b/.test(lowerText)) +
+      Number(/\binvestors?\b/.test(lowerText) && /\bventure\b/.test(lowerText));
+
+    if (jobScore >= 2 && jobScore >= rentScore && jobScore >= vcScore) {
+      return "jobs";
+    }
+    if (rentScore >= 2 && rentScore >= jobScore && rentScore >= vcScore) {
+      return "rentals";
+    }
+    if (vcScore >= 2 && vcScore >= jobScore && vcScore >= rentScore) {
+      return "startups";
+    }
+    return "unknown";
+  }
+
+  function getMainText(): string {
+    const candidates = [
+      document.querySelector("main"),
+      document.querySelector("[role='main']"),
+      document.querySelector("article"),
+      document.querySelector("#content"),
+      document.querySelector("#main-content"),
+      document.body,
+    ];
+    for (const el of candidates) {
+      if (!el) continue;
+      const text = (el.textContent || "").replace(/\s+/g, " ").trim();
+      if (text.length > 200) return text;
+    }
+    return (document.body?.textContent || "").replace(/\s+/g, " ").trim();
+  }
+
+  function scrapePage(): ScrapedPage {
+    const text = getMainText();
+    const truncated = text.slice(0, 20_000);
+    const category = detectCategory(truncated);
+    const vaultSkillsHint =
+      vault?.jobs && typeof vault.jobs.skills === "string"
+        ? vault.jobs.skills
+        : undefined;
+
+    const scraped: ScrapedPage = {
+      category,
+      url: location.href,
+      title: document.title,
+      textSample: truncated.slice(0, 600),
+    };
+
+    if (category === "jobs") {
+      scraped.salary = extractSalary(truncated);
+      scraped.yearsRequired = extractYearsRequired(truncated);
+      scraped.skills = extractSkills(truncated, vaultSkillsHint);
+      scraped.requiresUSAuth = extractRequiresUSAuth(truncated);
+      scraped.noVisaSponsorship = extractNoVisaSponsorship(truncated);
+      scraped.remote = extractRemote(truncated);
+    } else if (category === "rentals") {
+      scraped.rent = extractRent(truncated);
+      scraped.incomeMultiple = extractIncomeMultiple(truncated);
+      scraped.minCreditScore = extractMinCredit(truncated);
+      scraped.petsAllowed = extractPetsAllowed(truncated);
+    } else if (category === "startups") {
+      scraped.vcStages = extractVcStages(truncated);
+      scraped.vcCheckSize = extractVcCheckSize(truncated);
+    } else {
+      // Try to extract anything useful even when category is unknown
+      scraped.salary = extractSalary(truncated);
+      scraped.skills = extractSkills(truncated, vaultSkillsHint);
+    }
+
+    return scraped;
+  }
+
+  if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
+    chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+      if (!message || (message as { type?: string }).type !== "ANALYZE_PAGE") {
+        return false;
+      }
+      try {
+        const scraped = scrapePage();
+        sendResponse({ ok: true, scraped });
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return false;
+    });
   }
 })();

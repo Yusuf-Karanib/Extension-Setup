@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import DocumentParser from "./components/DocumentParser";
 import {
   DEFAULT_DATA,
@@ -12,6 +12,11 @@ import {
   type TabId,
   type VaultData,
 } from "./lib/vault";
+import {
+  computeMatch,
+  type MatchResult,
+  type ScrapedPage,
+} from "./lib/page-analysis";
 
 const TABS: { id: TabId; label: string; icon: ReactNode }[] = [
   {
@@ -165,6 +170,7 @@ export default function Popup() {
       </nav>
 
       <div className="flex-1 overflow-y-auto p-4 max-h-[440px] space-y-3">
+        <MatchScore vault={data} />
         <DocumentParser
           currentData={data}
           onApply={(merged) => setData(merged)}
