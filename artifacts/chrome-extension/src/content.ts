@@ -1165,10 +1165,12 @@ import {
     const host = location.hostname;
     const lowerText = text.toLowerCase();
 
+    const hostAndPath = host + location.pathname;
     if (
-      /(greenhouse|lever\.co|ashbyhq|workday|jobvite|smartrecruiters|indeed|linkedin\.com\/jobs|glassdoor|wellfound|angel\.co)/.test(
+      /(greenhouse|lever\.co|ashbyhq|workday|jobvite|smartrecruiters|indeed|glassdoor|wellfound|angel\.co)/.test(
         host,
-      )
+      ) ||
+      /linkedin\.com\/jobs/.test(hostAndPath)
     ) {
       return "jobs";
     }
