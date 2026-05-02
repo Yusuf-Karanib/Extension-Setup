@@ -188,6 +188,14 @@ function saveToStorage(data: VaultData): Promise<void> {
   });
 }
 
+function openDashboard(): void {
+  if (typeof chrome !== "undefined" && chrome.tabs?.create && chrome.runtime?.getURL) {
+    chrome.tabs.create({ url: chrome.runtime.getURL("dashboard.html") });
+    return;
+  }
+  window.open("/dashboard.html", "_blank", "noopener,noreferrer");
+}
+
 function mergeWithDefaults(stored: Partial<VaultData>): VaultData {
   return {
     jobs: { ...DEFAULT_DATA.jobs, ...(stored.jobs ?? {}) },
@@ -251,6 +259,16 @@ export default function Popup() {
           <p className="text-indigo-100 text-[11px] leading-tight">Your details, ready to autofill</p>
         </div>
         <SaveStatusBadge status={saveStatus} />
+        <button
+          onClick={openDashboard}
+          title="Open Application Tracker"
+          className="ml-1 inline-flex items-center gap-1 text-[11px] font-medium text-white bg-white/15 hover:bg-white/25 transition-colors rounded-md px-2 py-1"
+        >
+          <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth={2.5}>
+            <path strokeLinecap="round" strokeLinejoin="round" d="M4 6h16M4 12h10M4 18h16" />
+          </svg>
+          Tracker
+        </button>
       </header>
 
       <nav className="grid grid-cols-4 border-b border-gray-200 bg-gray-50">

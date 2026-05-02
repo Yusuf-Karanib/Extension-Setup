@@ -22,6 +22,7 @@ export default defineConfig(async ({ command }) => {
         rollupOptions: {
           input: {
             popup: path.resolve(import.meta.dirname, "popup.html"),
+            dashboard: path.resolve(import.meta.dirname, "dashboard.html"),
           },
           output: {
             entryFileNames: "[name].js",

@@ -23,10 +23,15 @@ pnpm workspace monorepo using TypeScript. Contains a Chrome Extension (Manifest 
 - **Target**: Chrome Extension Manifest V3
 - **Permissions**: `storage`, `activeTab`, `scripting`
 - **Entry points**:
-  - `popup.html` + `src/main.tsx` → popup UI (React app)
-  - `src/content.ts` → content script (IIFE bundle)
+  - `popup.html` + `src/main.tsx` → popup UI (Universal Vault — 4-tab profile form)
+  - `dashboard.html` + `src/dashboard-entry.tsx` → full-page Application Tracker (Kanban)
+  - `src/content.ts` → content script (IIFE bundle, autofill on any web form)
 - **manifest.json**: lives in `public/` and is copied to `dist/` on build
 - **Build output**: `dist/` — load this folder as an unpacked Chrome Extension
+- **External services**:
+  - Supabase (via `src/lib/supabase.ts`) — reads from `applications` table for the tracker
+  - Required env vars: `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY` (baked into build at compile time, must rebuild after changing)
+  - Expected `applications` schema: `id`, `company_name`, `domain` (`Job` | `Rental` | `Startup` | `Freelance`), `status` (`Draft` | `Applied` | `Interview/Negotiation` | `Rejected`), `date_applied`, optional `notes`, `url`, `created_at`
 
 ## Key Commands
 
