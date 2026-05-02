@@ -1,6 +1,7 @@
 const VAULT_KEY = "universal_vault_data";
 const API_KEY_STORAGE = "openai_api_key";
 const PORT_NAME = "uv-ai-generate";
+const KEEPALIVE_ALARM = "uv-ai-keepalive";
 
 interface GenerateRequest {
   type: "generate";
@@ -10,8 +11,178 @@ interface GenerateRequest {
   pageUrl: string;
 }
 
+interface GenerateAnswerRequest {
+  type: "GENERATE_ANSWER";
+  label: string;
+  metaDescription?: string;
+  pageTitle?: string;
+  pageUrl?: string;
+}
+
+interface GenerateAnswerResponse {
+  ok: boolean;
+  text?: string;
+  error?: string;
+}
+
 type IncomingMessage = GenerateRequest | { type: string; [k: string]: unknown };
 
+// --- MV3 keepalive ---------------------------------------------------------
+// MV3 service workers can be terminated after ~30s of inactivity. While a
+// generation is in flight we periodically ping chrome.storage to keep the
+// worker warm so long completions don't drop mid-stream.
+let activeGenerations = 0;
+
+function ensureKeepalive(): void {
+  if (activeGenerations === 0) return;
+  chrome.alarms?.create(KEEPALIVE_ALARM, { periodInMinutes: 0.4 });
+}
+
+function maybeStopKeepalive(): void {
+  if (activeGenerations > 0) return;
+  chrome.alarms?.clear(KEEPALIVE_ALARM);
+}
+
+chrome.alarms?.onAlarm.addListener((alarm) => {
+  if (alarm.name !== KEEPALIVE_ALARM) return;
+  // Touching storage resets the SW idle timer.
+  chrome.storage.local.get(null, () => void chrome.runtime.lastError);
+});
+
+function beginGeneration(): void {
+  activeGenerations++;
+  ensureKeepalive();
+}
+
+function endGeneration(): void {
+  activeGenerations = Math.max(0, activeGenerations - 1);
+  maybeStopKeepalive();
+}
+
+// --- Shared helpers --------------------------------------------------------
+
+interface PromptInput {
+  label: string;
+  metaDescription: string;
+  pageTitle: string;
+  pageUrl: string;
+}
+
+async function loadCredentialsAndProfile(): Promise<{
+  apiKey?: string;
+  profileText: string;
+}> {
+  const stored = await chrome.storage.local.get([API_KEY_STORAGE, VAULT_KEY]);
+  const apiKey = stored[API_KEY_STORAGE] as string | undefined;
+  const vault = stored[VAULT_KEY] as Record<string, unknown> | undefined;
+  const profileText = vault
+    ? JSON.stringify(vault, null, 2)
+    : "(no profile saved)";
+  return { apiKey, profileText };
+}
+
+function buildMessages(
+  input: PromptInput,
+  profileText: string,
+): { role: "system" | "user"; content: string }[] {
+  const system =
+    "You are an assistant that drafts concise, tailored, professional responses to open-ended application questions (cover letters, 'why are you a good fit', elevator pitches, etc). Match tone to the prompt and the company context. Do not invent facts that are not in the user's profile. Output only the response text — no preamble, headings, or markdown formatting.";
+  const user = [
+    `Page title: ${input.pageTitle}`,
+    `Page URL: ${input.pageUrl}`,
+    `Page description: ${input.metaDescription || "(none provided)"}`,
+    "",
+    `Question / field label: ${input.label}`,
+    "",
+    "User profile (JSON):",
+    profileText,
+    "",
+    "Write a tailored response. Keep it 3–6 sentences unless the question clearly demands a longer answer.",
+  ].join("\n");
+  return [
+    { role: "system", content: system },
+    { role: "user", content: user },
+  ];
+}
+
+async function generateAnswerOnce(
+  input: PromptInput,
+): Promise<GenerateAnswerResponse> {
+  beginGeneration();
+  try {
+    const { apiKey, profileText } = await loadCredentialsAndProfile();
+    if (!apiKey) {
+      return {
+        ok: false,
+        error:
+          'OpenAI API key not set. Save one to chrome.storage.local under "openai_api_key" via the extension popup.',
+      };
+    }
+
+    const res = await fetch("https://api.openai.com/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: "gpt-4o-mini",
+        temperature: 0.7,
+        messages: buildMessages(input, profileText),
+      }),
+    });
+
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      return {
+        ok: false,
+        error: `OpenAI request failed (${res.status}): ${text.slice(0, 240)}`,
+      };
+    }
+
+    const json = (await res.json()) as {
+      choices?: { message?: { content?: string } }[];
+    };
+    const text = json.choices?.[0]?.message?.content?.trim();
+    if (!text) {
+      return { ok: false, error: "OpenAI returned an empty response." };
+    }
+    return { ok: true, text };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    endGeneration();
+  }
+}
+
+// --- One-shot GENERATE_ANSWER message handler ------------------------------
+// MV3 requires returning `true` synchronously from onMessage to keep the
+// sendResponse channel open for async work. The keepalive alarm above
+// prevents the worker from being suspended mid-fetch.
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (!message || (message as { type?: string }).type !== "GENERATE_ANSWER") {
+    return false;
+  }
+  const req = message as GenerateAnswerRequest;
+  const input: PromptInput = {
+    label: req.label || "Open-ended question",
+    metaDescription: req.metaDescription ?? "",
+    pageTitle: req.pageTitle ?? "",
+    pageUrl: req.pageUrl ?? "",
+  };
+  generateAnswerOnce(input).then(sendResponse).catch((err) => {
+    sendResponse({
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  });
+  return true; // keep the message channel open for async sendResponse
+});
+
+// --- Streaming port handler (used by the in-page AI Generate button) -------
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== PORT_NAME) return;
 
@@ -24,42 +195,18 @@ chrome.runtime.onConnect.addListener((port) => {
     if (msg.type !== "generate") return;
     const req = msg as GenerateRequest;
 
+    beginGeneration();
     try {
-      const stored = await chrome.storage.local.get([
-        API_KEY_STORAGE,
-        VAULT_KEY,
-      ]);
-      const apiKey = stored[API_KEY_STORAGE] as string | undefined;
-      const vault = stored[VAULT_KEY] as Record<string, unknown> | undefined;
+      const { apiKey, profileText } = await loadCredentialsAndProfile();
 
       if (!apiKey) {
         port.postMessage({
           type: "error",
           message:
-            "OpenAI API key not set. Save one to chrome.storage.local under \"openai_api_key\" via the extension popup.",
+            'OpenAI API key not set. Save one to chrome.storage.local under "openai_api_key" via the extension popup.',
         });
         return;
       }
-
-      const profileText = vault
-        ? JSON.stringify(vault, null, 2)
-        : "(no profile saved)";
-
-      const system =
-        "You are an assistant that drafts concise, tailored, professional responses to open-ended application questions (cover letters, 'why are you a good fit', elevator pitches, etc). Match tone to the prompt and the company context. Do not invent facts that are not in the user's profile. Output only the response text — no preamble, headings, or markdown formatting.";
-
-      const user = [
-        `Page title: ${req.pageTitle}`,
-        `Page URL: ${req.pageUrl}`,
-        `Page description: ${req.metaDescription || "(none provided)"}`,
-        "",
-        `Question / field label: ${req.label}`,
-        "",
-        "User profile (JSON):",
-        profileText,
-        "",
-        "Write a tailored response. Keep it 3–6 sentences unless the question clearly demands a longer answer.",
-      ].join("\n");
 
       const res = await fetch("https://api.openai.com/v1/chat/completions", {
         method: "POST",
@@ -71,10 +218,7 @@ chrome.runtime.onConnect.addListener((port) => {
           model: "gpt-4o-mini",
           stream: true,
           temperature: 0.7,
-          messages: [
-            { role: "system", content: system },
-            { role: "user", content: user },
-          ],
+          messages: buildMessages(req, profileText),
         }),
       });
 
@@ -122,6 +266,8 @@ chrome.runtime.onConnect.addListener((port) => {
         type: "error",
         message: err instanceof Error ? err.message : String(err),
       });
+    } finally {
+      endGeneration();
     }
   });
 });
