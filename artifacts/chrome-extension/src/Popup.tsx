@@ -501,6 +501,274 @@ function FreelanceForm({
   );
 }
 
+interface AnalyzeResponse {
+  ok: boolean;
+  scraped?: ScrapedPage;
+  error?: string;
+}
+
+function requestPageScrape(): Promise<ScrapedPage> {
+  return new Promise((resolve, reject) => {
+    if (typeof chrome === "undefined" || !chrome.tabs?.query) {
+      reject(new Error("Chrome APIs unavailable — open this in the extension."));
+      return;
+    }
+    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+      const tab = tabs[0];
+      if (!tab?.id) {
+        reject(new Error("No active tab"));
+        return;
+      }
+      try {
+        chrome.tabs.sendMessage(
+          tab.id,
+          { type: "ANALYZE_PAGE" },
+          (response: AnalyzeResponse | undefined) => {
+            const lastError = chrome.runtime.lastError;
+            if (lastError) {
+              reject(
+                new Error(
+                  "Open a job, rental, or VC page and try again (no content script on this tab).",
+                ),
+              );
+              return;
+            }
+            if (!response?.ok || !response.scraped) {
+              reject(new Error(response?.error || "Failed to analyze page"));
+              return;
+            }
+            resolve(response.scraped);
+          },
+        );
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  });
+}
+
+function scoreColor(score: number): { ring: string; text: string; bg: string } {
+  if (score >= 75) return { ring: "stroke-emerald-500", text: "text-emerald-600", bg: "bg-emerald-50" };
+  if (score >= 50) return { ring: "stroke-amber-500", text: "text-amber-600", bg: "bg-amber-50" };
+  return { ring: "stroke-rose-500", text: "text-rose-600", bg: "bg-rose-50" };
+}
+
+function categoryLabel(c: ScrapedPage["category"]): string {
+  switch (c) {
+    case "jobs": return "Job listing";
+    case "rentals": return "Rental listing";
+    case "startups": return "Investor / VC page";
+    default: return "Page";
+  }
+}
+
+function MatchScore({ vault }: { vault: VaultData }) {
+  const [scraped, setScraped] = useState<ScrapedPage | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState(false);
+
+  async function analyze() {
+    setLoading(true);
+    setError(null);
+    try {
+      const result = await requestPageScrape();
+      setScraped(result);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setScraped(null);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    analyze();
+    // run once on mount
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const match: MatchResult | null = useMemo(
+    () => (scraped ? computeMatch(scraped, vault) : null),
+    [scraped, vault],
+  );
+
+  const colors = match ? scoreColor(match.score) : scoreColor(0);
+  const radius = 22;
+  const circumference = 2 * Math.PI * radius;
+  const offset = match ? circumference * (1 - match.score / 100) : circumference;
+
+  return (
+    <div className="rounded-lg border border-gray-200 bg-white overflow-hidden">
+      <div className="flex items-center gap-3 p-3">
+        {loading ? (
+          <div className="w-14 h-14 flex items-center justify-center">
+            <span className="w-5 h-5 border-2 border-gray-200 border-t-indigo-500 rounded-full animate-spin" />
+          </div>
+        ) : match ? (
+          <div className={`relative w-14 h-14 rounded-full flex items-center justify-center ${colors.bg}`}>
+            <svg width="56" height="56" viewBox="0 0 56 56" className="-rotate-90 absolute inset-0">
+              <circle
+                cx="28"
+                cy="28"
+                r={radius}
+                fill="none"
+                stroke="currentColor"
+                className="text-gray-200"
+                strokeWidth="4"
+              />
+              <circle
+                cx="28"
+                cy="28"
+                r={radius}
+                fill="none"
+                strokeWidth="4"
+                strokeLinecap="round"
+                className={colors.ring}
+                strokeDasharray={circumference}
+                strokeDashoffset={offset}
+                style={{ transition: "stroke-dashoffset 400ms ease" }}
+              />
+            </svg>
+            <span className={`relative text-sm font-bold ${colors.text}`}>
+              {match.score}
+            </span>
+          </div>
+        ) : (
+          <div className="w-14 h-14 rounded-full bg-gray-100 flex items-center justify-center text-gray-400 text-xs font-semibold">
+            —
+          </div>
+        )}
+
+        <div className="flex-1 min-w-0">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-gray-500">
+              Match Score
+            </h3>
+            <button
+              type="button"
+              onClick={analyze}
+              disabled={loading}
+              className="text-[11px] font-medium text-indigo-600 hover:text-indigo-700 disabled:text-gray-300 disabled:cursor-not-allowed"
+              title="Re-analyze the active page"
+            >
+              {loading ? "Analyzing…" : "Refresh"}
+            </button>
+          </div>
+          {scraped ? (
+            <p className="text-[12px] text-gray-700 truncate" title={scraped.title}>
+              {categoryLabel(scraped.category)}
+              {scraped.title ? ` · ${scraped.title}` : ""}
+            </p>
+          ) : (
+            <p className="text-[12px] text-gray-400">
+              {error || (loading ? "Reading the current page…" : "No data")}
+            </p>
+          )}
+        </div>
+      </div>
+
+      {match && (match.matched.length + match.missingKeywords.length + match.redFlags.length > 0) && (
+        <div className="border-t border-gray-100 px-3 py-2 space-y-2">
+          {match.redFlags.length > 0 && (
+            <SignalGroup
+              variant="red"
+              title="Red flags"
+              items={match.redFlags.map((s) => `${s.label}${s.detail ? ` — ${s.detail}` : ""}`)}
+            />
+          )}
+          {match.missingKeywords.length > 0 && (
+            <SignalGroup
+              variant="amber"
+              title="Missing"
+              items={match.missingKeywords
+                .slice(0, expanded ? undefined : 6)
+                .map((s) => s.label)}
+              moreCount={
+                !expanded && match.missingKeywords.length > 6
+                  ? match.missingKeywords.length - 6
+                  : 0
+              }
+              onShowMore={() => setExpanded(true)}
+            />
+          )}
+          {match.matched.length > 0 && (
+            <SignalGroup
+              variant="green"
+              title="Matched"
+              items={match.matched
+                .slice(0, expanded ? undefined : 6)
+                .map((s) => s.label)}
+              moreCount={
+                !expanded && match.matched.length > 6
+                  ? match.matched.length - 6
+                  : 0
+              }
+              onShowMore={() => setExpanded(true)}
+            />
+          )}
+        </div>
+      )}
+
+      {match && match.matched.length + match.missingKeywords.length + match.redFlags.length === 0 && !loading && (
+        <div className="border-t border-gray-100 px-3 py-2 text-[11px] text-gray-400">
+          Couldn't extract any structured requirements from this page.
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SignalGroup({
+  variant,
+  title,
+  items,
+  moreCount = 0,
+  onShowMore,
+}: {
+  variant: "red" | "amber" | "green";
+  title: string;
+  items: string[];
+  moreCount?: number;
+  onShowMore?: () => void;
+}) {
+  if (items.length === 0) return null;
+  const styles = {
+    red: { dot: "bg-rose-500", chip: "bg-rose-50 text-rose-700 border-rose-200" },
+    amber: { dot: "bg-amber-500", chip: "bg-amber-50 text-amber-700 border-amber-200" },
+    green: { dot: "bg-emerald-500", chip: "bg-emerald-50 text-emerald-700 border-emerald-200" },
+  }[variant];
+  return (
+    <div>
+      <div className="flex items-center gap-1.5 mb-1">
+        <span className={`w-1.5 h-1.5 rounded-full ${styles.dot}`} />
+        <span className="text-[10px] font-semibold uppercase tracking-wider text-gray-500">
+          {title}
+        </span>
+      </div>
+      <div className="flex flex-wrap gap-1">
+        {items.map((item, i) => (
+          <span
+            key={i}
+            className={`inline-flex items-center text-[11px] leading-tight px-1.5 py-0.5 rounded border ${styles.chip}`}
+          >
+            {item}
+          </span>
+        ))}
+        {moreCount > 0 && (
+          <button
+            type="button"
+            onClick={onShowMore}
+            className="text-[11px] text-gray-500 hover:text-gray-700 underline"
+          >
+            +{moreCount} more
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function SectionTitle({ children }: { children: ReactNode }) {
   return (
     <h2 className="text-[10px] font-semibold uppercase tracking-wider text-gray-400 mt-1 first:mt-0">
