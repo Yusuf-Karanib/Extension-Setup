@@ -4,6 +4,10 @@
   "description": "A Chrome Extension built with Vite + React + TypeScript + Tailwind CSS",
   "version": "1.0.0",
   "permissions": ["storage", "activeTab", "scripting"],
+  "host_permissions": ["https://api.openai.com/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
   "action": {
     "default_popup": "popup.html",
     "default_title": "My Chrome Extension"
