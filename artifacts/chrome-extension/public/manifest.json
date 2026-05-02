@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "My Chrome Extension",
+  "description": "A Chrome Extension built with Vite + React + TypeScript + Tailwind CSS",
+  "version": "1.0.0",
+  "permissions": ["storage", "activeTab", "scripting"],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "My Chrome Extension"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

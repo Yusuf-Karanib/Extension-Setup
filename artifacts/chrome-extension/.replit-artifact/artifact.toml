@@ -1,0 +1,31 @@
+kind = "web"
+previewPath = "/"
+title = "Chrome Extension"
+version = "1.0.0"
+id = "artifacts/chrome-extension"
+router = "path"
+
+[[integratedSkills]]
+name = "react-vite"
+version = "1.0.0"
+
+[[services]]
+name = "web"
+paths = [ "/" ]
+localPort = 21280
+
+[services.development]
+run = "pnpm --filter @workspace/chrome-extension run dev"
+
+[services.production]
+build = [ "pnpm", "--filter", "@workspace/chrome-extension", "run", "build" ]
+publicDir = "artifacts/chrome-extension/dist/public"
+serve = "static"
+
+[[services.production.rewrites]]
+from = "/*"
+to = "/index.html"
+
+[services.env]
+PORT = "21280"
+BASE_PATH = "/"
