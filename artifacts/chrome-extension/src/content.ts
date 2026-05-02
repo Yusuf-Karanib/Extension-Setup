@@ -341,6 +341,30 @@
     },
   ];
 
+  const OPEN_ENDED_PATTERNS: RegExp[] = [
+    /\bcover[\s_-]?letter\b/i,
+    /\bwhy[\s\S]{0,40}(good[\s_-]?fit|hire[\s_-]?you|interested|join|want[\s_-]?to[\s_-]?work)/i,
+    /\bwhy[\s_-]?(this[\s_-]?)?(company|role|position|us|team)\b/i,
+    /\belevator[\s_-]?pitch\b/i,
+    /\btell[\s_-]?us[\s_-]?about[\s_-]?yourself\b/i,
+    /\bpersonal[\s_-]?statement\b/i,
+    /\bmotivation\b/i,
+    /\bwhat[\s_-]?makes[\s_-]?you\b/i,
+    /\bshort[\s_-]?bio\b/i,
+    /\babout[\s_-]?yourself\b/i,
+    /\badditional[\s_-]?information\b/i,
+    /\b(your[\s_-]?)?statement[\s_-]?of[\s_-]?(purpose|interest)\b/i,
+    /\bintroduce[\s_-]?yourself\b/i,
+  ];
+
+  const AI_BUTTON_DEFAULT_HTML = `
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12 3l1.5 4.5L18 9l-4.5 1.5L12 15l-1.5-4.5L6 9l4.5-1.5L12 3z"/>
+      <path d="M19 14l.8 2.2L22 17l-2.2.8L19 20l-.8-2.2L16 17l2.2-.8L19 14z"/>
+    </svg>
+    <span>AI Generate</span>
+  `;
+
   let vault: VaultData | null = null;
   let activeInput: HTMLInputElement | HTMLTextAreaElement | null = null;
   let activeMatch: FieldPattern | null = null;
@@ -349,6 +373,13 @@
   let labelEl: HTMLSpanElement | null = null;
   let containerEl: HTMLDivElement | null = null;
   let hideTimer: ReturnType<typeof setTimeout> | null = null;
+
+  let aiContainerEl: HTMLDivElement | null = null;
+  let aiButtonEl: HTMLButtonElement | null = null;
+  let aiActiveInput: HTMLTextAreaElement | null = null;
+  let aiHideTimer: ReturnType<typeof setTimeout> | null = null;
+  let aiPort: chrome.runtime.Port | null = null;
+  let aiStreaming = false;
 
   function injectStyles(): void {
     if (document.getElementById(STYLE_ID)) return;
@@ -415,6 +446,62 @@
         white-space: nowrap;
         letter-spacing: 0.02em;
       }
+      .uv-ai-container {
+        position: fixed;
+        z-index: 2147483646;
+        display: none;
+        align-items: center;
+        gap: 4px;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        pointer-events: none;
+      }
+      .uv-ai-container[data-visible="true"] {
+        display: inline-flex;
+      }
+      .uv-ai-button {
+        all: unset;
+        box-sizing: border-box;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 5px 10px;
+        height: 24px;
+        font-size: 11px;
+        font-weight: 600;
+        line-height: 1;
+        color: #ffffff;
+        background: linear-gradient(135deg, #0ea5e9 0%, #6366f1 60%, #a855f7 100%);
+        border-radius: 6px;
+        box-shadow: 0 2px 8px rgba(99, 102, 241, 0.4), 0 0 0 1px rgba(255,255,255,0.12) inset;
+        cursor: pointer;
+        pointer-events: auto;
+        transition: transform 120ms ease, box-shadow 120ms ease, opacity 120ms ease;
+        white-space: nowrap;
+        letter-spacing: 0.01em;
+      }
+      .uv-ai-button:hover {
+        transform: translateY(-1px);
+        box-shadow: 0 4px 14px rgba(99, 102, 241, 0.5), 0 0 0 1px rgba(255,255,255,0.18) inset;
+      }
+      .uv-ai-button:active {
+        transform: translateY(0);
+      }
+      .uv-ai-button[data-busy="true"] {
+        opacity: 0.85;
+        cursor: progress;
+      }
+      .uv-ai-button svg {
+        width: 12px;
+        height: 12px;
+        flex-shrink: 0;
+      }
+      .uv-ai-button[data-busy="true"] svg {
+        animation: uv-spin 1s linear infinite;
+      }
+      @keyframes uv-spin {
+        from { transform: rotate(0deg); }
+        to { transform: rotate(360deg); }
+      }
     `;
     (document.head || document.documentElement).appendChild(style);
   }
@@ -461,6 +548,38 @@
     containerEl.addEventListener("mouseleave", scheduleHide);
 
     document.documentElement.appendChild(containerEl);
+  }
+
+  function buildAiButton(): void {
+    if (aiContainerEl) return;
+
+    aiContainerEl = document.createElement("div");
+    aiContainerEl.className = "uv-ai-container";
+
+    aiButtonEl = document.createElement("button");
+    aiButtonEl.type = "button";
+    aiButtonEl.className = "uv-ai-button";
+    aiButtonEl.setAttribute("aria-label", "Generate AI response for this field");
+    aiButtonEl.innerHTML = AI_BUTTON_DEFAULT_HTML;
+
+    aiContainerEl.appendChild(aiButtonEl);
+
+    aiButtonEl.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+
+    aiButtonEl.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!aiActiveInput || aiStreaming) return;
+      startAiGeneration(aiActiveInput);
+    });
+
+    aiContainerEl.addEventListener("mouseenter", cancelAiHide);
+    aiContainerEl.addEventListener("mouseleave", scheduleAiHide);
+
+    document.documentElement.appendChild(aiContainerEl);
   }
 
   function flashSuccess(): void {
@@ -617,9 +736,71 @@
     return null;
   }
 
+  function isOpenEndedTextarea(el: HTMLTextAreaElement): boolean {
+    const signals = getInputSignals(el);
+    if (!signals) return false;
+    return OPEN_ENDED_PATTERNS.some((re) => re.test(signals));
+  }
+
+  function getFieldLabelText(
+    el: HTMLInputElement | HTMLTextAreaElement,
+  ): string {
+    const aria = el.getAttribute("aria-label");
+    if (aria?.trim()) return aria.trim();
+    const ariaLabelledBy = el.getAttribute("aria-labelledby");
+    if (ariaLabelledBy) {
+      const parts: string[] = [];
+      ariaLabelledBy.split(/\s+/).forEach((id) => {
+        const node = document.getElementById(id);
+        if (node?.textContent?.trim()) parts.push(node.textContent.trim());
+      });
+      if (parts.length > 0) return parts.join(" ");
+    }
+    if (el.id) {
+      try {
+        const lbl = document.querySelector(
+          `label[for="${CSS.escape(el.id)}"]`,
+        );
+        if (lbl?.textContent?.trim()) return lbl.textContent.trim();
+      } catch {
+        // ignore
+      }
+    }
+    const parentLabel = el.closest("label");
+    if (parentLabel?.textContent?.trim()) {
+      return parentLabel.textContent
+        .replace(el.value || "", "")
+        .replace(/\s+/g, " ")
+        .trim();
+    }
+    if (el.placeholder?.trim()) return el.placeholder.trim();
+    if (el.name) return el.name;
+    return "Open-ended question";
+  }
+
+  function getMetaDescription(): string {
+    const meta = document.querySelector('meta[name="description"]');
+    const ogDesc = document.querySelector('meta[property="og:description"]');
+    return (
+      meta?.getAttribute("content") ||
+      ogDesc?.getAttribute("content") ||
+      ""
+    ).trim();
+  }
+
   function processInput(el: Element): void {
     if (!isFillableInput(el)) return;
     if (el.hasAttribute(PROCESSED_ATTR)) return;
+
+    if (el instanceof HTMLTextAreaElement && isOpenEndedTextarea(el)) {
+      el.setAttribute(PROCESSED_ATTR, "ai");
+      el.setAttribute("data-uv-ai", "true");
+      el.addEventListener("focus", () => showAiButton(el));
+      el.addEventListener("mouseenter", () => showAiButton(el));
+      el.addEventListener("blur", () => scheduleAiHide());
+      el.addEventListener("mouseleave", () => scheduleAiHide());
+      return;
+    }
 
     const match = matchInputToField(el);
     if (!match) return;
@@ -696,6 +877,156 @@
     if (activeInput && containerEl?.dataset.visible === "true") {
       positionContainer(activeInput);
     }
+    if (aiActiveInput && aiContainerEl?.dataset.visible === "true") {
+      positionAiContainer(aiActiveInput);
+    }
+  }
+
+  function showAiButton(input: HTMLTextAreaElement): void {
+    if (!aiContainerEl) return;
+    cancelAiHide();
+    aiActiveInput = input;
+    positionAiContainer(input);
+    aiContainerEl.dataset.visible = "true";
+  }
+
+  function scheduleAiHide(): void {
+    cancelAiHide();
+    aiHideTimer = setTimeout(() => {
+      if (!aiContainerEl || aiStreaming) return;
+      aiContainerEl.dataset.visible = "false";
+      aiActiveInput = null;
+    }, 250);
+  }
+
+  function cancelAiHide(): void {
+    if (aiHideTimer) {
+      clearTimeout(aiHideTimer);
+      aiHideTimer = null;
+    }
+  }
+
+  function positionAiContainer(input: HTMLTextAreaElement): void {
+    if (!aiContainerEl) return;
+    const rect = input.getBoundingClientRect();
+    const top = Math.max(4, rect.top + 6);
+    const right = Math.max(4, window.innerWidth - rect.right + 6);
+    aiContainerEl.style.top = `${top}px`;
+    aiContainerEl.style.right = `${right}px`;
+    aiContainerEl.style.left = "auto";
+  }
+
+  function setAiButtonState(
+    text: string,
+    opts: { busy?: boolean; success?: boolean; error?: boolean } = {},
+  ): void {
+    if (!aiButtonEl) return;
+    const icon = opts.busy
+      ? `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>`
+      : opts.success
+        ? `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>`
+        : opts.error
+          ? `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`
+          : "";
+    aiButtonEl.innerHTML = `${icon}<span>${text}</span>`;
+    aiButtonEl.dataset.busy = opts.busy ? "true" : "false";
+    if (opts.success) {
+      aiButtonEl.style.background =
+        "linear-gradient(135deg, #10b981 0%, #059669 100%)";
+    } else if (opts.error) {
+      aiButtonEl.style.background =
+        "linear-gradient(135deg, #ef4444 0%, #b91c1c 100%)";
+    } else {
+      aiButtonEl.style.background = "";
+    }
+  }
+
+  function resetAiButton(): void {
+    if (!aiButtonEl) return;
+    aiButtonEl.innerHTML = AI_BUTTON_DEFAULT_HTML;
+    aiButtonEl.dataset.busy = "false";
+    aiButtonEl.style.background = "";
+  }
+
+  function startAiGeneration(input: HTMLTextAreaElement): void {
+    if (typeof chrome === "undefined" || !chrome.runtime?.connect) {
+      setAiButtonState("Unavailable", { error: true });
+      setTimeout(resetAiButton, 2000);
+      return;
+    }
+
+    aiStreaming = true;
+    setAiButtonState("Generating", { busy: true });
+    setNativeValue(input, "");
+
+    const label = getFieldLabelText(input);
+    const metaDescription = getMetaDescription();
+    const pageTitle = document.title;
+    const pageUrl = location.href;
+
+    let port: chrome.runtime.Port;
+    try {
+      port = chrome.runtime.connect({ name: "uv-ai-generate" });
+    } catch (err) {
+      console.error("[universal-vault] failed to connect to background:", err);
+      aiStreaming = false;
+      setAiButtonState("Error", { error: true });
+      setTimeout(resetAiButton, 2500);
+      return;
+    }
+    aiPort = port;
+
+    port.onMessage.addListener(
+      (msg: { type: string; text?: string; message?: string }) => {
+        if (msg?.type === "chunk" && typeof msg.text === "string") {
+          const next = (input.value || "") + msg.text;
+          setNativeValue(input, next);
+          try {
+            input.selectionStart = input.selectionEnd = input.value.length;
+          } catch {
+            // ignore
+          }
+        } else if (msg?.type === "done") {
+          finishAi(true);
+        } else if (msg?.type === "error") {
+          console.error("[universal-vault] AI error:", msg.message);
+          aiStreaming = false;
+          setAiButtonState("Error", { error: true });
+          setTimeout(resetAiButton, 3000);
+          try {
+            port.disconnect();
+          } catch {
+            // ignore
+          }
+          aiPort = null;
+        }
+      },
+    );
+
+    port.onDisconnect.addListener(() => {
+      if (aiStreaming) finishAi(false);
+      aiPort = null;
+    });
+
+    port.postMessage({
+      type: "generate",
+      label,
+      metaDescription,
+      pageTitle,
+      pageUrl,
+    });
+  }
+
+  function finishAi(success: boolean): void {
+    aiStreaming = false;
+    setAiButtonState(success ? "Done" : "Stopped", { success });
+    setTimeout(resetAiButton, 1500);
+    try {
+      aiPort?.disconnect();
+    } catch {
+      // ignore
+    }
+    aiPort = null;
   }
 
   function loadVault(): Promise<void> {
