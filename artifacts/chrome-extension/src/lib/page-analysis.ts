@@ -136,35 +136,39 @@ function parseMoney(raw: string): number | undefined {
   return n;
 }
 
+const MONEY_TOKEN = String.raw`\d{1,3}(?:,\d{3})+(?:\.\d+)?\s*[kKmM]?|\d+(?:\.\d+)?\s*[kKmM]?|\d{4,}(?:\.\d+)?`;
+const RANGE_SEP = String.raw`(?:\s*(?:-|–|—|to)\s*)`;
+
 export function extractSalary(text: string): SalaryRange | undefined {
-  const range =
-    /\$\s*(\d{1,3}(?:,\d{3})*(?:\.\d+)?\s*[kKmM]?)\s*[-–—to]+\s*\$?\s*(\d{1,3}(?:,\d{3})*(?:\.\d+)?\s*[kKmM]?)/.exec(
-      text,
-    );
+  const rangeRe = new RegExp(
+    String.raw`\$\s*(${MONEY_TOKEN})${RANGE_SEP}\$?\s*(${MONEY_TOKEN})`,
+  );
+  const range = rangeRe.exec(text);
   if (range) {
-    return {
-      min: parseMoney(range[1]),
-      max: parseMoney(range[2]),
-      raw: range[0],
-    };
+    const min = parseMoney(range[1]);
+    const max = parseMoney(range[2]);
+    // Filter out tiny amounts that are likely not salaries (e.g. "$5 to $10")
+    if (min !== undefined && max !== undefined && max >= 1_000) {
+      return { min, max, raw: range[0] };
+    }
   }
-  const single =
-    /\$\s*(\d{1,3}(?:,\d{3})+(?:\.\d+)?\s*[kKmM]?)(?!\s*\/\s*(?:mo|month))/.exec(
-      text,
-    );
+  const singleRe = new RegExp(
+    String.raw`\$\s*(${MONEY_TOKEN})(?!\s*(?:/|per)\s*(?:mo|month|hr|hour))`,
+  );
+  const single = singleRe.exec(text);
   if (single) {
-    return {
-      min: parseMoney(single[1]),
-      max: parseMoney(single[1]),
-      raw: single[0],
-    };
+    const n = parseMoney(single[1]);
+    if (n !== undefined && n >= 10_000) {
+      return { min: n, max: n, raw: single[0] };
+    }
   }
   return undefined;
 }
 
 export function extractYearsRequired(text: string): number | undefined {
+  // Matches: "5 years", "5+ years", "5-7 years", "5 to 7 years", "at least 5 years"
   const m =
-    /(\d+)\+?\s*(?:to\s*\d+\s*)?years?\s*(?:of\s+)?(?:professional\s+)?(?:experience|exp\b)/i.exec(
+    /(\d+)\s*(?:\+|(?:\s*(?:-|–|—|to)\s*\d+))?\s*years?\s*(?:of\s+)?(?:professional\s+)?(?:experience|exp\b)/i.exec(
       text,
     );
   if (!m) return undefined;
@@ -194,11 +198,14 @@ export function extractSkills(text: string, vaultSkills?: string): string[] {
 }
 
 export function extractRent(text: string): { amount: number; raw: string } | undefined {
+  // Accept "$2,500/mo", "$2500/month", "$2500 per month"
   const m =
-    /\$\s*(\d{1,3}(?:,\d{3})*)\s*(?:\/|per\s+)\s*(?:mo|month)\b/i.exec(text);
+    /\$\s*(\d{1,3}(?:,\d{3})+|\d{3,6})\s*(?:\/|per\s+)\s*(?:mo|month)\b/i.exec(
+      text,
+    );
   if (!m) return undefined;
   const amount = parseMoney(m[1]);
-  if (amount === undefined) return undefined;
+  if (amount === undefined || amount < 100) return undefined;
   return { amount, raw: m[0] };
 }
 
@@ -256,7 +263,7 @@ export function extractVcStages(text: string): string[] {
 
 export function extractVcCheckSize(text: string): SalaryRange | undefined {
   const m =
-    /check\s*size[^$]{0,40}\$\s*(\d+(?:\.\d+)?\s*[kKmM]?)\s*[-–—to]+\s*\$?\s*(\d+(?:\.\d+)?\s*[kKmM]?)/i.exec(
+    /check\s*size[^$]{0,40}\$\s*(\d+(?:\.\d+)?\s*[kKmM]?)\s*(?:-|–|—|to)\s*\$?\s*(\d+(?:\.\d+)?\s*[kKmM]?)/i.exec(
       text,
     );
   if (m) {
@@ -306,8 +313,34 @@ export function computeMatch(
       .filter(Boolean);
     const pageSkills = (scraped.skills || []).map((s) => s.toLowerCase());
 
+    const SKILL_SYNONYMS: Record<string, string[]> = {
+      js: ["javascript"],
+      javascript: ["js"],
+      ts: ["typescript"],
+      typescript: ["ts"],
+      node: ["node.js", "nodejs"],
+      "node.js": ["node", "nodejs"],
+      nodejs: ["node", "node.js"],
+      golang: ["go"],
+      go: ["golang"],
+      postgres: ["postgresql"],
+      postgresql: ["postgres"],
+      nextjs: ["next.js"],
+      "next.js": ["nextjs"],
+      ml: ["machine learning"],
+      "machine learning": ["ml"],
+      ai: ["artificial intelligence"],
+    };
+
+    function skillsEqual(a: string, b: string): boolean {
+      if (a === b) return true;
+      if ((SKILL_SYNONYMS[a] || []).includes(b)) return true;
+      if ((SKILL_SYNONYMS[b] || []).includes(a)) return true;
+      return false;
+    }
+
     for (const skill of pageSkills) {
-      if (vaultSkills.some((vs) => vs === skill || vs.includes(skill) || skill.includes(vs))) {
+      if (vaultSkills.some((vs) => skillsEqual(vs, skill))) {
         matched.push({ label: skill });
       } else {
         missingKeywords.push({ label: skill });
