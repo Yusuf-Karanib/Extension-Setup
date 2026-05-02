@@ -822,7 +822,6 @@
   }
 
   function scanPage(): void {
-    if (!vault) return;
     const inputs = document.querySelectorAll("input, textarea");
     inputs.forEach((el) => processInput(el));
   }
@@ -1047,6 +1046,7 @@
       el.removeAttribute(PROCESSED_ATTR);
       el.removeAttribute("data-uv-category");
       el.removeAttribute("data-uv-field");
+      el.removeAttribute("data-uv-ai");
     });
   }
 
@@ -1127,6 +1127,7 @@
     await loadVault();
     injectStyles();
     buildButton();
+    buildAiButton();
     scanPage();
     watchDom();
     watchStorage();
