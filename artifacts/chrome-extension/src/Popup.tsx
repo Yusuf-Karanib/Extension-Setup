@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 
 type TabId = "jobs" | "rentals" | "startups" | "freelance";
 
@@ -116,7 +116,7 @@ const DEFAULT_DATA: VaultData = {
   },
 };
 
-const TABS: { id: TabId; label: string; icon: JSX.Element }[] = [
+const TABS: { id: TabId; label: string; icon: ReactNode }[] = [
   {
     id: "jobs",
     label: "Jobs",
@@ -602,7 +602,7 @@ function FreelanceForm({
   );
 }
 
-function SectionTitle({ children }: { children: React.ReactNode }) {
+function SectionTitle({ children }: { children: ReactNode }) {
   return (
     <h2 className="text-[10px] font-semibold uppercase tracking-wider text-gray-400 mt-1 first:mt-0">
       {children}
