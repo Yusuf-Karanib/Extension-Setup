@@ -17,8 +17,9 @@
 import { execSync } from "node:child_process";
 import { chromium as chromiumExtra } from "playwright-extra";
 import StealthPlugin from "puppeteer-extra-plugin-stealth";
-import type { Browser } from "playwright";
+import type { Browser, Page } from "playwright";
 import { logger } from "./logger";
+import { fillForm, type FillOptions, type FillResult } from "./playwrightFiller";
 
 // puppeteer-extra-plugin-stealth registers a bundle of evasions
 // (navigator.webdriver, chrome.runtime, languages, etc.). Calling .use()
@@ -129,6 +130,62 @@ export async function navigate(
     return result;
   } finally {
     // Always close the context, even on error, to avoid leaking pages.
+    await ctx.close().catch(() => {});
+  }
+}
+
+export interface NavigateAndFillResult extends NavigateResult {
+  fill: FillResult;
+}
+
+// Navigate + fill in a single browser context. Splitting this out from
+// `navigate` keeps the simple "just go to the URL" path available for
+// callers that haven't wired vault data yet, while letting /api/process
+// drive the full pipeline once a plaintext vault is available.
+export async function navigateAndFill(
+  targetUrl: string,
+  vault: unknown,
+  options: FillOptions & NavigateOptions = {},
+): Promise<NavigateAndFillResult> {
+  const browser = await getBrowser();
+  const ctx = await browser.newContext({
+    userAgent:
+      "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36",
+    viewport: { width: 1280, height: 800 },
+  });
+  try {
+    const page: Page = await ctx.newPage();
+    const startedAt = Date.now();
+    const response = await page.goto(targetUrl, {
+      waitUntil: "domcontentloaded",
+      timeout: options.timeoutMs ?? 30_000,
+    });
+    const fill = await fillForm(page, vault, options);
+    const title = await page.title().catch(() => "");
+    const finalUrl = page.url();
+    const result: NavigateAndFillResult = {
+      finalUrl,
+      title,
+      statusCode: response?.status() ?? null,
+      loadMs: Date.now() - startedAt,
+      fill,
+    };
+    logger.info(
+      {
+        targetUrl,
+        finalUrl,
+        statusCode: result.statusCode,
+        loadMs: result.loadMs,
+        fieldsDetected: fill.fieldsDetected,
+        shortFilled: fill.shortFilled,
+        selectsFilled: fill.selectsFilled,
+        essaysGenerated: fill.essaysGenerated,
+        essaysFailed: fill.essaysFailed,
+      },
+      "playwright_navigate_and_fill_succeeded",
+    );
+    return result;
+  } finally {
     await ctx.close().catch(() => {});
   }
 }
