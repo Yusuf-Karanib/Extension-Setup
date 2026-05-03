@@ -122,6 +122,8 @@ type LoadState =
   | { kind: "error"; message: string }
   | { kind: "unconfigured" };
 
+type DashboardTab = "tracker" | "discovery";
+
 export default function Dashboard() {
   const [state, setState] = useState<LoadState>(
     isSupabaseConfigured ? { kind: "loading" } : { kind: "unconfigured" },
@@ -131,6 +133,7 @@ export default function Dashboard() {
     "all",
   );
   const [query, setQuery] = useState("");
+  const [tab, setTab] = useState<DashboardTab>("tracker");
 
   async function load() {
     const client = getSupabaseClient();
@@ -225,72 +228,127 @@ export default function Dashboard() {
           <div className="flex-1" />
 
           <div className="flex items-center gap-2">
-            <div className="relative">
-              <svg className="w-4 h-4 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth={2}>
-                <path strokeLinecap="round" strokeLinejoin="round" d="M21 21l-4.35-4.35M11 19a8 8 0 100-16 8 8 0 000 16z" />
-              </svg>
-              <input
-                type="text"
-                placeholder="Search…"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                className="h-9 w-56 pl-8 pr-3 rounded-md border border-slate-200 bg-white text-sm placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
-              />
-            </div>
+            {/* Tracker-only controls. Hidden on Discovery because the
+                search/domain filter target the kanban rows; Discovery has
+                its own per-tab filters and there's no global "refresh"
+                concept for the static feed. */}
+            {tab === "tracker" && (
+              <>
+                <div className="relative">
+                  <svg className="w-4 h-4 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth={2}>
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M21 21l-4.35-4.35M11 19a8 8 0 100-16 8 8 0 000 16z" />
+                  </svg>
+                  <input
+                    type="text"
+                    placeholder="Search…"
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    className="h-9 w-56 pl-8 pr-3 rounded-md border border-slate-200 bg-white text-sm placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
+                  />
+                </div>
 
-            <select
-              value={domainFilter}
-              onChange={(e) =>
-                setDomainFilter(e.target.value as "all" | ApplicationDomain)
-              }
-              className="h-9 px-2.5 rounded-md border border-slate-200 bg-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
-            >
-              <option value="all">All domains</option>
-              <option value="Job">Job</option>
-              <option value="Rental">Rental</option>
-              <option value="Startup">Startup</option>
-              <option value="Freelance">Freelance</option>
-            </select>
+                <select
+                  value={domainFilter}
+                  onChange={(e) =>
+                    setDomainFilter(e.target.value as "all" | ApplicationDomain)
+                  }
+                  className="h-9 px-2.5 rounded-md border border-slate-200 bg-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
+                >
+                  <option value="all">All domains</option>
+                  <option value="Job">Job</option>
+                  <option value="Rental">Rental</option>
+                  <option value="Startup">Startup</option>
+                  <option value="Freelance">Freelance</option>
+                </select>
 
-            <button
-              onClick={load}
-              disabled={refreshing || state.kind === "unconfigured"}
-              className="h-9 px-3 rounded-md bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5 transition-colors"
-            >
-              <svg
-                className={`w-4 h-4 ${refreshing ? "animate-spin" : ""}`}
-                fill="none"
-                stroke="currentColor"
-                viewBox="0 0 24 24"
-                strokeWidth={2}
-              >
-                <path strokeLinecap="round" strokeLinejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-              </svg>
-              Refresh
-            </button>
+                <button
+                  onClick={load}
+                  disabled={refreshing || state.kind === "unconfigured"}
+                  className="h-9 px-3 rounded-md bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5 transition-colors"
+                >
+                  <svg
+                    className={`w-4 h-4 ${refreshing ? "animate-spin" : ""}`}
+                    fill="none"
+                    stroke="currentColor"
+                    viewBox="0 0 24 24"
+                    strokeWidth={2}
+                  >
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                  </svg>
+                  Refresh
+                </button>
+              </>
+            )}
           </div>
+        </div>
+
+        {/* Tab strip. Sits inside the sticky header so it stays visible
+            while scrolling either view. */}
+        <div className="max-w-[1600px] mx-auto px-6 flex items-center gap-1 -mb-px">
+          <TabButton
+            active={tab === "tracker"}
+            onClick={() => setTab("tracker")}
+            label="Tracker"
+          />
+          <TabButton
+            active={tab === "discovery"}
+            onClick={() => setTab("discovery")}
+            label="Discovery"
+          />
         </div>
       </header>
 
       <main className="max-w-[1600px] mx-auto px-6 py-6 space-y-6">
         {state.kind === "unconfigured" && <UnconfiguredBanner />}
-        {state.kind === "error" && <ErrorBanner message={state.message} onRetry={load} />}
+        {state.kind === "error" && tab === "tracker" && (
+          <ErrorBanner message={state.message} onRetry={load} />
+        )}
 
-        {isSupabaseConfigured && <MassApplyPanel />}
+        {tab === "tracker" && (
+          <>
+            {isSupabaseConfigured && <MassApplyPanel />}
 
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
-          {STATUSES.map((status) => (
-            <Column
-              key={status}
-              status={status}
-              total={totals[status]}
-              rows={grouped[status]}
-              isLoading={state.kind === "loading"}
-            />
-          ))}
-        </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+              {STATUSES.map((status) => (
+                <Column
+                  key={status}
+                  status={status}
+                  total={totals[status]}
+                  rows={grouped[status]}
+                  isLoading={state.kind === "loading"}
+                />
+              ))}
+            </div>
+          </>
+        )}
+
+        {tab === "discovery" && <DiscoveryPanel />}
       </main>
     </div>
+  );
+}
+
+function TabButton({
+  active,
+  onClick,
+  label,
+}: {
+  active: boolean;
+  onClick: () => void;
+  label: string;
+}) {
+  return (
+    <button
+      onClick={onClick}
+      className={
+        "px-4 py-2 text-sm font-medium border-b-2 -mb-px transition-colors " +
+        (active
+          ? "border-indigo-600 text-indigo-700"
+          : "border-transparent text-slate-500 hover:text-slate-800")
+      }
+    >
+      {label}
+    </button>
   );
 }
 
@@ -889,6 +947,490 @@ function QueueRow({ row }: { row: SubmissionQueueRow }) {
         )}
       </td>
     </tr>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Discovery
+// ---------------------------------------------------------------------------
+//
+// "Discovery" is a curated feed of trending opportunities across the four
+// vault domains. Each card has a Quick Apply button that drops a single
+// row into the same `submission_queue` table that Mass Apply uses, so the
+// existing headless worker picks it up unchanged — the user never leaves
+// the dashboard. Status updates land in the Mass Apply queue table on the
+// Tracker tab; we keep ephemeral per-card state here purely for
+// immediate-feedback UX (queueing → queued, or error).
+//
+// The listings are static mock data for now. The shape mirrors what an
+// RSS / aggregator feed would return, so swapping in a real source later
+// is just rewriting `loadDiscoveryListings`.
+
+interface DiscoveryListing {
+  id: string;
+  domain: SubmissionQueueDomain;
+  title: string;
+  org: string;
+  location: string;
+  meta: string;
+  tags: string[];
+  applyUrl: string;
+  postedLabel: string;
+  source: string;
+}
+
+const MOCK_LISTINGS: DiscoveryListing[] = [
+  {
+    id: "job-anthropic-fe",
+    domain: "Job",
+    title: "Senior Frontend Engineer",
+    org: "Anthropic",
+    location: "San Francisco · Hybrid",
+    meta: "$210k–$285k",
+    tags: ["TypeScript", "React", "Next.js"],
+    applyUrl: "https://jobs.example.com/anthropic/senior-frontend",
+    postedLabel: "2d ago",
+    source: "Greenhouse",
+  },
+  {
+    id: "job-stripe-be",
+    domain: "Job",
+    title: "Backend Engineer, Payments",
+    org: "Stripe",
+    location: "Remote · US",
+    meta: "$195k–$260k",
+    tags: ["Go", "Postgres", "Kafka"],
+    applyUrl: "https://jobs.example.com/stripe/backend-payments",
+    postedLabel: "5h ago",
+    source: "Lever",
+  },
+  {
+    id: "job-linear-design",
+    domain: "Job",
+    title: "Product Designer",
+    org: "Linear",
+    location: "Remote · Worldwide",
+    meta: "$160k–$220k",
+    tags: ["Figma", "Design Systems", "Prototyping"],
+    applyUrl: "https://jobs.example.com/linear/product-designer",
+    postedLabel: "1d ago",
+    source: "Workable",
+  },
+  {
+    id: "rental-mission-2br",
+    domain: "Rental",
+    title: "2BR loft, Mission",
+    org: "Bayview Realty",
+    location: "San Francisco · 94110",
+    meta: "$4,650/mo",
+    tags: ["Pets ok", "In-unit laundry", "Available May 15"],
+    applyUrl: "https://rentals.example.com/sf/mission-2br-loft",
+    postedLabel: "3d ago",
+    source: "Zillow",
+  },
+  {
+    id: "rental-williamsburg-1br",
+    domain: "Rental",
+    title: "1BR, Williamsburg",
+    org: "Northside Properties",
+    location: "Brooklyn · 11211",
+    meta: "$3,200/mo",
+    tags: ["No pets", "Doorman", "Available now"],
+    applyUrl: "https://rentals.example.com/nyc/williamsburg-1br",
+    postedLabel: "12h ago",
+    source: "StreetEasy",
+  },
+  {
+    id: "startup-yc-w26-vault",
+    domain: "Startup",
+    title: "Seed round — VaultOps",
+    org: "Y Combinator W26",
+    location: "Remote-first",
+    meta: "$2.5M target · $25k min check",
+    tags: ["DevTools", "B2B SaaS", "AI"],
+    applyUrl: "https://startups.example.com/vaultops/seed",
+    postedLabel: "1d ago",
+    source: "AngelList",
+  },
+  {
+    id: "startup-cera-series-a",
+    domain: "Startup",
+    title: "Series A — Cera Health",
+    org: "Cera",
+    location: "London",
+    meta: "$18M target · $250k min check",
+    tags: ["Healthcare", "Marketplace"],
+    applyUrl: "https://startups.example.com/cera/series-a",
+    postedLabel: "4d ago",
+    source: "Crunchbase",
+  },
+  {
+    id: "freelance-shopify-migration",
+    domain: "Freelance",
+    title: "Shopify → Next.js migration",
+    org: "Northwind Goods",
+    location: "Remote",
+    meta: "$8,000 fixed · 3 weeks",
+    tags: ["Next.js", "Shopify", "Storefront API"],
+    applyUrl: "https://freelance.example.com/projects/northwind-shopify",
+    postedLabel: "6h ago",
+    source: "Toptal",
+  },
+  {
+    id: "freelance-rag-eval",
+    domain: "Freelance",
+    title: "RAG eval harness build-out",
+    org: "Quanta Labs",
+    location: "Remote · US/EU",
+    meta: "$120/hr · 40hr/wk · 8 weeks",
+    tags: ["Python", "LLM", "Evals"],
+    applyUrl: "https://freelance.example.com/projects/quanta-rag-evals",
+    postedLabel: "2d ago",
+    source: "Contra",
+  },
+];
+
+// Returns mock listings synchronously today; written as an async function
+// so swapping in a real RSS / aggregator fetch later is a one-line change
+// and the calling component already handles the loading state.
+async function loadDiscoveryListings(): Promise<DiscoveryListing[]> {
+  return MOCK_LISTINGS;
+}
+
+function DiscoveryPanel() {
+  const [session, setSession] = useState<ExtensionSession | null>(null);
+  const [sessionLoaded, setSessionLoaded] = useState(false);
+
+  // Mirrors MassApplyPanel: load + watch + self-expiring timer so a
+  // long-open dashboard transitions to signed-out the moment the JWT
+  // ages out, instead of silently failing on the next Quick Apply
+  // insert.
+  useEffect(() => {
+    let cancelled = false;
+    let expiryTimer: ReturnType<typeof setTimeout> | null = null;
+
+    function scheduleExpiry(s: ExtensionSession | null) {
+      if (expiryTimer) {
+        clearTimeout(expiryTimer);
+        expiryTimer = null;
+      }
+      if (!s || s.expiresAtMs === null) return;
+      const delay = s.expiresAtMs - Date.now();
+      // setTimeout caps at ~24.8d; if the token is somehow further out
+      // we skip the schedule and rely on a future remount or storage
+      // event to refresh us.
+      if (delay <= 0 || delay > 2_147_483_647) return;
+      expiryTimer = setTimeout(() => {
+        if (!cancelled) setSession(null);
+      }, delay);
+    }
+
+    loadExtensionSession().then((s) => {
+      if (cancelled) return;
+      setSession(s);
+      setSessionLoaded(true);
+      scheduleExpiry(s);
+    });
+    const off = watchExtensionSession((s) => {
+      if (cancelled) return;
+      setSession(s);
+      scheduleExpiry(s);
+    });
+    return () => {
+      cancelled = true;
+      if (expiryTimer) clearTimeout(expiryTimer);
+      off();
+    };
+  }, []);
+
+  if (!isSupabaseConfigured) {
+    return (
+      <section className="rounded-xl bg-white border border-slate-200 shadow-sm p-5">
+        <h2 className="text-base font-semibold text-slate-900 mb-1">
+          Discovery
+        </h2>
+        <p className="text-sm text-slate-600">
+          Configure Supabase in the extension to enable Quick Apply.
+        </p>
+      </section>
+    );
+  }
+  if (!sessionLoaded) {
+    return (
+      <section className="rounded-xl bg-white border border-slate-200 shadow-sm p-5">
+        <div className="h-5 w-40 bg-slate-100 rounded animate-pulse" />
+      </section>
+    );
+  }
+  if (!session) return <DiscoverySignedOut />;
+  return <DiscoveryAuthed session={session} />;
+}
+
+function DiscoverySignedOut() {
+  return (
+    <section className="rounded-xl bg-white border border-slate-200 shadow-sm p-5">
+      <h2 className="text-base font-semibold text-slate-900 mb-1">
+        Discovery
+      </h2>
+      <p className="text-sm text-slate-600">
+        Sign in from the extension popup to browse trending opportunities and
+        Quick Apply with one click — the cloud worker submits on your behalf.
+      </p>
+    </section>
+  );
+}
+
+// Per-listing UI state for the Quick Apply button. We do NOT persist
+// these — switching tabs or refreshing resets them. The authoritative
+// status of any submission lives in `submission_queue` and is rendered
+// by the Mass Apply queue table on the Tracker tab.
+type QuickApplyState =
+  | { kind: "idle" }
+  | { kind: "queueing" }
+  | { kind: "queued" }
+  | { kind: "error"; message: string };
+
+function DiscoveryAuthed({ session }: { session: ExtensionSession }) {
+  const client = useMemo(
+    () => getAuthedSupabaseClient(session.accessToken),
+    [session.accessToken],
+  );
+
+  const [listings, setListings] = useState<DiscoveryListing[] | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [domainFilter, setDomainFilter] =
+    useState<"all" | SubmissionQueueDomain>("all");
+  const [statuses, setStatuses] = useState<Record<string, QuickApplyState>>({});
+  // Synchronous in-flight set. setState is async — two rapid clicks can
+  // both see `statuses[id].kind === "idle"` and both call `.insert()`
+  // before React re-renders. Mutating this ref is synchronous, so the
+  // second click sees `inFlight.current.has(id)` immediately and bails.
+  const inFlight = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    let cancelled = false;
+    loadDiscoveryListings()
+      .then((rows) => {
+        if (!cancelled) setListings(rows);
+      })
+      .catch((e: unknown) => {
+        if (!cancelled)
+          setLoadError(e instanceof Error ? e.message : String(e));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const filtered = useMemo(() => {
+    if (!listings) return [];
+    if (domainFilter === "all") return listings;
+    return listings.filter((l) => l.domain === domainFilter);
+  }, [listings, domainFilter]);
+
+  async function quickApply(listing: DiscoveryListing) {
+    if (!client) return;
+    // Synchronous double-submit guard. The DB has no unique constraint
+    // on (user, url) so this ref-based check is the only thing standing
+    // between a panicked double-click and two queue rows.
+    if (inFlight.current.has(listing.id)) return;
+    const current = statuses[listing.id]?.kind;
+    if (current === "queued") return;
+    inFlight.current.add(listing.id);
+
+    setStatuses((s) => ({ ...s, [listing.id]: { kind: "queueing" } }));
+
+    const row: Database["public"]["Tables"]["submission_queue"]["Insert"] = {
+      user_id: session.userId,
+      target_url: listing.applyUrl,
+      domain_type: listing.domain,
+    };
+    // Same `as unknown as never` cast pattern as MassApplyForm — see the
+    // comment there for the postgrest-js typing rationale.
+    const { error } = await client
+      .from("submission_queue")
+      .insert(row as unknown as never);
+
+    if (error) {
+      // Release the in-flight slot so the user can retry after fixing
+      // whatever the error was (expired token, RLS, network, etc.).
+      inFlight.current.delete(listing.id);
+      setStatuses((s) => ({
+        ...s,
+        [listing.id]: { kind: "error", message: error.message },
+      }));
+      return;
+    }
+    // Successful insert: keep the id in `inFlight` permanently so
+    // subsequent clicks (even after the React state shows "queued") are
+    // belt-and-suspenders blocked.
+    setStatuses((s) => ({ ...s, [listing.id]: { kind: "queued" } }));
+  }
+
+  if (!client) {
+    return (
+      <section className="rounded-xl bg-white border border-amber-200 bg-amber-50 p-5 text-sm text-amber-900">
+        Supabase isn't configured for the dashboard build.
+      </section>
+    );
+  }
+
+  return (
+    <section className="rounded-xl bg-white border border-slate-200 shadow-sm">
+      <header className="px-5 py-4 border-b border-slate-100 flex items-center gap-3">
+        <div className="flex-1">
+          <h2 className="text-base font-semibold text-slate-900">Discovery</h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Trending opportunities across jobs, rentals, startups, and
+            freelance gigs. Click Quick Apply to dispatch the cloud worker
+            without leaving the dashboard.
+          </p>
+        </div>
+        <select
+          value={domainFilter}
+          onChange={(e) =>
+            setDomainFilter(e.target.value as "all" | SubmissionQueueDomain)
+          }
+          className="h-8 px-2 rounded-md border border-slate-200 bg-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
+        >
+          <option value="all">All domains</option>
+          {QUEUE_DOMAINS.map((d) => (
+            <option key={d} value={d}>
+              {d}
+            </option>
+          ))}
+        </select>
+      </header>
+
+      {loadError && (
+        <div className="px-5 py-3 text-sm text-rose-700 bg-rose-50 border-b border-rose-100">
+          Couldn't load listings: {loadError}
+        </div>
+      )}
+
+      {listings === null ? (
+        <div className="px-5 py-10 text-sm text-slate-500 text-center">
+          Loading listings…
+        </div>
+      ) : filtered.length === 0 ? (
+        <div className="px-5 py-10 text-sm text-slate-500 text-center">
+          No listings in this domain right now. Check back soon.
+        </div>
+      ) : (
+        <ul className="divide-y divide-slate-100">
+          {filtered.map((l) => (
+            <DiscoveryListingRow
+              key={l.id}
+              listing={l}
+              status={statuses[l.id] ?? { kind: "idle" }}
+              onQuickApply={() => quickApply(l)}
+            />
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+function DiscoveryListingRow({
+  listing,
+  status,
+  onQuickApply,
+}: {
+  listing: DiscoveryListing;
+  status: QuickApplyState;
+  onQuickApply: () => void;
+}) {
+  const meta = DOMAIN_META[listing.domain];
+  const disabled = status.kind === "queueing" || status.kind === "queued";
+
+  let buttonLabel: string;
+  if (status.kind === "queueing") buttonLabel = "Queueing…";
+  else if (status.kind === "queued") buttonLabel = "Queued ✓";
+  else buttonLabel = "Quick Apply";
+
+  return (
+    <li className="px-5 py-4 flex items-start gap-4 hover:bg-slate-50/50 transition-colors">
+      <div
+        className={`shrink-0 w-10 h-10 rounded-lg ${meta.bg} ${meta.text} flex items-center justify-center text-lg`}
+        aria-hidden="true"
+      >
+        {meta.emoji}
+      </div>
+
+      <div className="flex-1 min-w-0">
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className="font-semibold text-slate-900 text-sm">
+            {listing.title}
+          </span>
+          <span className="text-slate-500 text-sm">· {listing.org}</span>
+          <span
+            className={`text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded ${meta.bg} ${meta.text}`}
+          >
+            {meta.label}
+          </span>
+        </div>
+
+        <div className="text-xs text-slate-500 mt-0.5 flex items-center gap-2 flex-wrap">
+          <span>{listing.location}</span>
+          <span>·</span>
+          <span className="font-medium text-slate-700">{listing.meta}</span>
+          <span>·</span>
+          <span>{listing.postedLabel}</span>
+          <span>·</span>
+          <span className="italic">{listing.source}</span>
+        </div>
+
+        {listing.tags.length > 0 && (
+          <div className="mt-2 flex flex-wrap gap-1">
+            {listing.tags.map((tag) => (
+              <span
+                key={tag}
+                className="text-[11px] px-1.5 py-0.5 rounded border border-slate-200 bg-white text-slate-600"
+              >
+                {tag}
+              </span>
+            ))}
+          </div>
+        )}
+
+        {status.kind === "error" && (
+          <div className="mt-2 text-xs text-rose-700">
+            Couldn't queue: {status.message}
+          </div>
+        )}
+        {status.kind === "queued" && (
+          <div className="mt-2 text-xs text-emerald-700">
+            Queued. Track progress on the Tracker tab → Mass Apply.
+          </div>
+        )}
+      </div>
+
+      <div className="shrink-0 flex flex-col items-end gap-1.5">
+        <button
+          onClick={onQuickApply}
+          disabled={disabled}
+          className={
+            "h-9 px-3.5 rounded-md text-sm font-medium transition-colors " +
+            (status.kind === "queued"
+              ? "bg-emerald-600 text-white cursor-default"
+              : status.kind === "queueing"
+                ? "bg-indigo-300 text-white cursor-wait"
+                : "bg-indigo-600 text-white hover:bg-indigo-500")
+          }
+        >
+          {buttonLabel}
+        </button>
+        <a
+          href={listing.applyUrl}
+          target="_blank"
+          rel="noreferrer noopener"
+          className="text-[11px] text-slate-500 hover:text-slate-800 hover:underline"
+        >
+          View listing ↗
+        </a>
+      </div>
+    </li>
   );
 }
 
