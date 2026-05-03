@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import DocumentParser from "./components/DocumentParser";
+import ResumePaste from "./components/ResumePaste";
 import {
   DEFAULT_DATA,
   loadFromStorage,
@@ -207,7 +208,18 @@ export default function Popup() {
 
       <div className="flex-1 overflow-y-auto p-4 max-h-[440px] space-y-3">
         {activeTab !== "qa" && <MatchScore vault={data} />}
-        {activeTab !== "qa" && (
+        {/* Strict domain isolation: the Jobs tab uses a Jobs-only Paste
+            Resume + Edit & Review flow. Other tabs keep the generic PDF
+            DocumentParser, scoped to their own hint. */}
+        {activeTab === "jobs" && (
+          <ResumePaste
+            currentJobs={data.jobs}
+            onSave={(nextJobs) =>
+              setData((prev) => ({ ...prev, jobs: nextJobs }))
+            }
+          />
+        )}
+        {activeTab !== "qa" && activeTab !== "jobs" && (
           <DocumentParser
             currentData={data}
             onApply={(merged) => setData(merged)}
