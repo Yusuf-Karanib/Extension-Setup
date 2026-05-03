@@ -400,6 +400,25 @@ import {
   let containerEl: HTMLDivElement | null = null;
   let hideTimer: ReturnType<typeof setTimeout> | null = null;
 
+  // Ghost-text autocomplete: a single shared overlay floats above the
+  // focused input and renders the suggested vault value as gray "ghost"
+  // text after the prefix the user has already typed. Tab accepts; Esc
+  // dismisses for that input until next focus.
+  //
+  // The overlay lives inside a CLOSED shadow root attached to a stub host
+  // we append to documentElement. Page scripts can still see the empty
+  // host div, but `host.shadowRoot` returns null for a closed root, so the
+  // suggested vault value is NOT readable from page JS via DOM traversal.
+  // Without this, a malicious site could harvest vault values just by
+  // focusing matched inputs and querying our overlay's textContent.
+  let ghostHostEl: HTMLDivElement | null = null;
+  let ghostEl: HTMLDivElement | null = null;
+  let ghostTypedEl: HTMLSpanElement | null = null;
+  let ghostSuggestEl: HTMLSpanElement | null = null;
+  let ghostInput: HTMLInputElement | HTMLTextAreaElement | null = null;
+  let ghostValue = "";
+  const ghostSuppressed = new WeakSet<Element>();
+
   let aiContainerEl: HTMLDivElement | null = null;
   let aiButtonEl: HTMLButtonElement | null = null;
   let aiActiveInput: HTMLTextAreaElement | null = null;
@@ -871,6 +890,50 @@ import {
       el.addEventListener("mouseenter", () => showButton(el, match, value));
       el.addEventListener("blur", () => scheduleHide());
       el.addEventListener("mouseleave", () => scheduleHide());
+
+      // Ghost-text autocomplete (Copilot-style): show the suggested vault
+      // value as inline gray text while the field is focused, accept on
+      // Tab, dismiss on Esc, and re-render on every keystroke so the
+      // ghost only shows when the typed text is still a prefix.
+      el.addEventListener("focus", () => {
+        // Esc-dismissal is "until next focus" per spec — clear the
+        // suppression flag here, before showGhost re-evaluates it.
+        ghostSuppressed.delete(el);
+        showGhost(el, value);
+      });
+      el.addEventListener("blur", () => {
+        if (ghostInput === el) hideGhost();
+      });
+      el.addEventListener("input", () => {
+        if (ghostInput === el && !renderGhost(el, value)) hideGhost();
+      });
+      el.addEventListener(
+        "keydown",
+        (ev: Event) => {
+          const e = ev as KeyboardEvent;
+          if (ghostInput !== el) return;
+          // Reject synthetic events. A malicious page could otherwise
+          // programmatically focus a matched input and dispatch a
+          // synthetic Tab keydown to silently inject the vault value
+          // into the input, then read it back. isTrusted is only true
+          // for events the user actually generated.
+          if (!e.isTrusted) return;
+          if (e.key === "Tab" && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+            if (acceptGhost()) {
+              // Stop the page from also processing Tab (would shift focus
+              // before the page sees our injected value as part of the
+              // change event).
+              e.preventDefault();
+              e.stopPropagation();
+            }
+          } else if (e.key === "Escape") {
+            ghostSuppressed.add(el);
+            hideGhost();
+          }
+        },
+        // Capture phase so we run before any page-level Tab handlers.
+        true,
+      );
       return;
     }
 
@@ -1666,6 +1729,203 @@ import {
    *  because some sites (Workday, Greenhouse) apply !important rules to their
    *  own inputs. The original colour is preserved on data-uv-prev-bg in case
    *  we ever want to restore it. */
+  // ---------------------------------------------------------------------
+  // Ghost-text autocomplete
+  // ---------------------------------------------------------------------
+
+  function buildGhost(): void {
+    if (ghostEl) return;
+    // Stub host in light DOM. We deliberately keep it empty and styled to
+    // 0x0 so it doesn't influence layout, focus order, or accessibility.
+    // The real overlay lives inside the closed shadow root below — closed
+    // mode means `host.shadowRoot` is null from outside, so page JS cannot
+    // read the suggestion text via DOM traversal.
+    ghostHostEl = document.createElement("div");
+    ghostHostEl.setAttribute("aria-hidden", "true");
+    ghostHostEl.style.cssText =
+      "all: initial; position: fixed; top: 0; left: 0; width: 0; height: 0; pointer-events: none; z-index: 2147483645;";
+    const root = ghostHostEl.attachShadow({ mode: "closed" });
+    // Styles live INSIDE the shadow tree because page-level CSS can't
+    // cross the shadow boundary. The typed span uses color: transparent so
+    // the input's own glyphs show through underneath with their real
+    // metrics; the suggestion span is the visible gray "ghost" text.
+    root.innerHTML = `
+      <style>
+        :host { display: block; }
+        .uv-ghost-overlay {
+          position: fixed;
+          margin: 0;
+          padding: 0;
+          border: 0;
+          background: transparent;
+          pointer-events: none;
+          overflow: hidden;
+          box-sizing: border-box;
+          display: none;
+        }
+        .uv-ghost-overlay[data-visible="true"] { display: block; }
+        .uv-ghost-typed { color: transparent !important; }
+        .uv-ghost-suggest { color: #9ca3af !important; opacity: 0.85; }
+      </style>
+      <div class="uv-ghost-overlay" aria-hidden="true">
+        <span class="uv-ghost-typed"></span><span class="uv-ghost-suggest"></span>
+      </div>
+    `;
+    ghostEl = root.querySelector(".uv-ghost-overlay") as HTMLDivElement;
+    ghostTypedEl = root.querySelector(".uv-ghost-typed") as HTMLSpanElement;
+    ghostSuggestEl = root.querySelector(".uv-ghost-suggest") as HTMLSpanElement;
+    document.documentElement.appendChild(ghostHostEl);
+  }
+
+  /** Copy the input's text-rendering computed styles to the ghost overlay
+   *  so the suggestion lines up character-for-character with what the user
+   *  is typing into the real input underneath. */
+  function copyInputStyleToGhost(
+    input: HTMLInputElement | HTMLTextAreaElement,
+  ): void {
+    if (!ghostEl) return;
+    const cs = window.getComputedStyle(input);
+    ghostEl.style.fontFamily = cs.fontFamily;
+    ghostEl.style.fontSize = cs.fontSize;
+    ghostEl.style.fontWeight = cs.fontWeight;
+    ghostEl.style.fontStyle = cs.fontStyle;
+    ghostEl.style.letterSpacing = cs.letterSpacing;
+    ghostEl.style.lineHeight = cs.lineHeight;
+    ghostEl.style.textTransform = cs.textTransform;
+    ghostEl.style.textIndent = cs.textIndent;
+    ghostEl.style.direction = cs.direction;
+    ghostEl.style.textAlign = cs.textAlign;
+    if (input instanceof HTMLTextAreaElement) {
+      ghostEl.style.whiteSpace = "pre-wrap";
+      ghostEl.style.wordBreak = "break-word";
+    } else {
+      ghostEl.style.whiteSpace = "pre";
+      ghostEl.style.wordBreak = "normal";
+    }
+  }
+
+  function positionGhost(input: HTMLInputElement | HTMLTextAreaElement): void {
+    if (!ghostEl) return;
+    const rect = getInputViewportRect(input);
+    const cs = window.getComputedStyle(input);
+    const padTop = parseFloat(cs.paddingTop) || 0;
+    const padLeft = parseFloat(cs.paddingLeft) || 0;
+    const padRight = parseFloat(cs.paddingRight) || 0;
+    const padBottom = parseFloat(cs.paddingBottom) || 0;
+    const borderLeft = parseFloat(cs.borderLeftWidth) || 0;
+    const borderRight = parseFloat(cs.borderRightWidth) || 0;
+    const borderTop = parseFloat(cs.borderTopWidth) || 0;
+    const borderBottom = parseFloat(cs.borderBottomWidth) || 0;
+    ghostEl.style.top = `${rect.top + borderTop + padTop}px`;
+    ghostEl.style.left = `${rect.left + borderLeft + padLeft}px`;
+    ghostEl.style.width = `${Math.max(
+      0,
+      rect.width - borderLeft - borderRight - padLeft - padRight,
+    )}px`;
+    ghostEl.style.height = `${Math.max(
+      0,
+      rect.height - borderTop - borderBottom - padTop - padBottom,
+    )}px`;
+  }
+
+  function isPrefixMatch(typed: string, value: string): boolean {
+    if (!typed) return true;
+    return value.toLowerCase().startsWith(typed.toLowerCase());
+  }
+
+  /** Update the overlay text based on what the user has typed so far. The
+   *  typed prefix is rendered with the user's exact characters (case
+   *  preserved) so the transparent span matches the real glyph widths,
+   *  and the remainder is the suffix of the suggestion. Returns false when
+   *  the ghost should be hidden — e.g. nothing left to suggest, or the
+   *  user has typed something that diverges from the suggestion. */
+  function renderGhost(
+    input: HTMLInputElement | HTMLTextAreaElement,
+    value: string,
+  ): boolean {
+    if (!ghostEl) return false;
+    const typed = input.value;
+    if (!isPrefixMatch(typed, value)) return false;
+    const remainder = value.slice(typed.length);
+    if (!remainder) return false;
+    if (!ghostTypedEl || !ghostSuggestEl) return false;
+    ghostTypedEl.textContent = typed;
+    ghostSuggestEl.textContent = remainder;
+    ghostEl.setAttribute("data-visible", "true");
+    return true;
+  }
+
+  function ghostOnScrollOrResize(): void {
+    if (!ghostInput) return;
+    if (!ghostInput.isConnected) {
+      hideGhost();
+      return;
+    }
+    positionGhost(ghostInput);
+  }
+
+  function attachGhostReposListeners(): void {
+    // Capture-phase scroll so we catch scrolls on inner containers too,
+    // not just window. The browser ignores duplicate identical
+    // (target, type, capture, listener) registrations, so calling this
+    // repeatedly across focus changes is safe.
+    window.addEventListener("scroll", ghostOnScrollOrResize, true);
+    window.addEventListener("resize", ghostOnScrollOrResize);
+  }
+
+  function detachGhostReposListeners(): void {
+    window.removeEventListener("scroll", ghostOnScrollOrResize, true);
+    window.removeEventListener("resize", ghostOnScrollOrResize);
+  }
+
+  function showGhost(
+    input: HTMLInputElement | HTMLTextAreaElement,
+    value: string,
+  ): void {
+    if (!value) return;
+    if (ghostSuppressed.has(input)) return;
+    // Don't reveal a suggestion through a masked field — that would defeat
+    // the masking. Also skip non-text-rendering inputs.
+    if (input instanceof HTMLInputElement) {
+      const t = (input.type || "").toLowerCase();
+      if (t === "password" || t === "hidden" || t === "file") return;
+    }
+    buildGhost();
+    ghostInput = input;
+    ghostValue = value;
+    copyInputStyleToGhost(input);
+    positionGhost(input);
+    if (!renderGhost(input, value)) {
+      hideGhost();
+      return;
+    }
+    attachGhostReposListeners();
+  }
+
+  function hideGhost(): void {
+    if (ghostEl) {
+      ghostEl.removeAttribute("data-visible");
+    }
+    ghostInput = null;
+    ghostValue = "";
+    detachGhostReposListeners();
+  }
+
+  /** Tab-key handler: commit the current ghost suggestion into the real
+   *  input via the same setNativeValue path used by the Autofill button,
+   *  so React/Vue/Workday's controlled-input listeners see a proper
+   *  input+change event. Returns true when something was actually
+   *  injected so the keydown handler knows whether to swallow Tab. */
+  function acceptGhost(): boolean {
+    if (!ghostInput || !ghostValue) return false;
+    if (!isPrefixMatch(ghostInput.value, ghostValue)) return false;
+    if (ghostInput.value === ghostValue) return false;
+    setNativeValue(ghostInput, ghostValue);
+    markFilled(ghostInput);
+    hideGhost();
+    return true;
+  }
+
   function markFilled(el: HTMLInputElement | HTMLTextAreaElement): void {
     if (el.getAttribute("data-uv-filled") === "true") return;
     try {
