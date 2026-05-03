@@ -483,9 +483,117 @@ async function getSupabaseAuthToken(): Promise<string> {
   return SUPABASE_ANON_KEY;
 }
 
+// Webhook key — single user-configurable URL set in the Options page.
+// Posted to in parallel with the Supabase insert so external integrations
+// (Notion, Airtable, n8n, Zapier) can sync without us coupling to their
+// auth schemes.
+const WEBHOOK_URL_KEY = "tracker_webhook_url";
+
+interface WebhookApplicationPayload {
+  company: string;
+  url: string;
+  date: string;
+  domain: ApplicationDomain;
+  pageTitle?: string;
+  sourceHost?: string;
+  // Stable schema marker so downstream automations can route by source.
+  source: "universal-vault";
+  event: "application.recorded";
+  recordedAt: string;
+}
+
+function isLikelySafeWebhookUrl(raw: string): URL | null {
+  try {
+    const u = new URL(raw);
+    // Force HTTPS — http would expose the company name to anyone on
+    // the network. Localhost is allowed over http for self-hosted
+    // testing setups (n8n on 127.0.0.1 etc).
+    if (u.protocol === "https:") return u;
+    if (
+      u.protocol === "http:" &&
+      (u.hostname === "localhost" || u.hostname === "127.0.0.1")
+    ) {
+      return u;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function postToWebhook(
+  payload: WebhookApplicationPayload,
+): Promise<void> {
+  let stored: Record<string, unknown>;
+  try {
+    stored = await chrome.storage.local.get([WEBHOOK_URL_KEY]);
+  } catch {
+    return;
+  }
+  const raw = (stored[WEBHOOK_URL_KEY] as string | undefined)?.trim();
+  if (!raw) return;
+  const u = isLikelySafeWebhookUrl(raw);
+  if (!u) {
+    console.warn(
+      "[universal-vault] Refusing to POST to non-HTTPS webhook:",
+      raw,
+    );
+    return;
+  }
+  // 8s timeout — webhooks should be fast; we don't want a slow endpoint
+  // to block the service worker indefinitely.
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 8000);
+  try {
+    const res = await fetch(u.toString(), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: ac.signal,
+    });
+    if (!res.ok) {
+      console.warn(
+        `[universal-vault] Webhook POST failed (${res.status}) to ${u.host}`,
+      );
+    }
+  } catch (err) {
+    console.warn(
+      "[universal-vault] Webhook POST error:",
+      err instanceof Error ? err.message : String(err),
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function recordApplication(
   req: RecordApplicationRequest,
 ): Promise<RecordApplicationResponse> {
+  // Build the webhook payload up front so we can POST it even when
+  // Supabase is unconfigured — webhooks let users sync to Notion /
+  // Airtable as a complete alternative to Supabase.
+  const dateApplied = new Date().toISOString().slice(0, 10);
+  let sourceHost: string | undefined;
+  try {
+    sourceHost = new URL(req.url).host;
+  } catch {
+    // Malformed URL — leave host undefined.
+  }
+  const webhookPayload: WebhookApplicationPayload = {
+    company: req.companyName.slice(0, 200),
+    url: req.url,
+    date: dateApplied,
+    domain: req.domain,
+    pageTitle: req.pageTitle?.slice(0, 500),
+    sourceHost,
+    source: "universal-vault",
+    event: "application.recorded",
+    recordedAt: new Date().toISOString(),
+  };
+  // Fire-and-forget: webhook delivery must never block (or fail) the
+  // Supabase insert response the content script is awaiting.
+  void postToWebhook(webhookPayload);
+
   if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
     return { ok: false, skipped: "no-supabase-config" };
   }
@@ -496,7 +604,7 @@ async function recordApplication(
     company_name: req.companyName.slice(0, 200),
     domain: req.domain,
     status: "Applied",
-    date_applied: new Date().toISOString().slice(0, 10),
+    date_applied: dateApplied,
     url: req.url,
     notes: req.pageTitle?.slice(0, 500) ?? null,
   };
@@ -528,6 +636,85 @@ async function recordApplication(
     };
   }
 }
+
+// TEST_WEBHOOK — fires a synthetic application payload at the configured
+// webhook URL so the user can verify their Notion/Airtable/Zapier hook
+// from the Options page without actually submitting an application.
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!message || (message as { type?: string }).type !== "TEST_WEBHOOK") {
+    return false;
+  }
+  // Restrict to extension-origin senders (popup / options page). A
+  // malicious content script could otherwise call TEST_WEBHOOK with an
+  // arbitrary URL override and use us as a confused-deputy POST relay.
+  const senderId = sender?.id;
+  const senderUrl = sender?.url ?? "";
+  const fromExtension =
+    senderId === chrome.runtime.id &&
+    senderUrl.startsWith(`chrome-extension://${chrome.runtime.id}/`);
+  if (!fromExtension) {
+    sendResponse({ ok: false, error: "Unauthorized sender." });
+    return false;
+  }
+  const overrideUrl = (message as { url?: string }).url;
+  (async () => {
+    const raw =
+      overrideUrl !== undefined
+        ? overrideUrl
+        : ((await chrome.storage.local.get([WEBHOOK_URL_KEY]))[
+            WEBHOOK_URL_KEY
+          ] as string | undefined);
+    const trimmed = (raw ?? "").trim();
+    if (!trimmed) {
+      sendResponse({ ok: false, error: "No webhook URL configured." });
+      return;
+    }
+    const u = isLikelySafeWebhookUrl(trimmed);
+    if (!u) {
+      sendResponse({
+        ok: false,
+        error: "Webhook URL must be HTTPS (or http://localhost).",
+      });
+      return;
+    }
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 8000);
+    try {
+      const res = await fetch(u.toString(), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          company: "Universal Vault Test",
+          url: "https://example.com/test-application",
+          date: new Date().toISOString().slice(0, 10),
+          domain: "Job",
+          pageTitle: "Test ping from Universal Vault",
+          sourceHost: "example.com",
+          source: "universal-vault",
+          event: "webhook.test",
+          recordedAt: new Date().toISOString(),
+        }),
+        signal: ac.signal,
+      });
+      if (!res.ok) {
+        sendResponse({
+          ok: false,
+          error: `Webhook responded with HTTP ${res.status}.`,
+        });
+      } else {
+        sendResponse({ ok: true, status: res.status });
+      }
+    } catch (err) {
+      sendResponse({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  })();
+  return true;
+});
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (

@@ -144,9 +144,240 @@ export default function Options() {
         <ApiKeysPanel />
         <VaultEditorPanel />
         <PrivacyPanel />
+        <WebhooksPanel />
         <DataPortabilityPanel />
       </div>
     </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Webhooks panel — POST every recorded application to a user-supplied URL
+// ---------------------------------------------------------------------------
+
+const WEBHOOK_URL_KEY = "tracker_webhook_url";
+
+function isValidWebhookUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    if (u.protocol === "https:") return true;
+    if (
+      u.protocol === "http:" &&
+      (u.hostname === "localhost" || u.hostname === "127.0.0.1")
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function WebhooksPanel() {
+  const [url, setUrl] = useState("");
+  const [savedUrl, setSavedUrl] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [info, setInfo] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    readChromeStorage([WEBHOOK_URL_KEY])
+      .then((stored) => {
+        const v = (stored[WEBHOOK_URL_KEY] as string | undefined) ?? "";
+        setUrl(v);
+        setSavedUrl(v);
+      })
+      .finally(() => setLoading(false));
+  }, []);
+
+  const trimmed = url.trim();
+  const dirty = trimmed !== savedUrl;
+  const looksValid = trimmed.length === 0 || isValidWebhookUrl(trimmed);
+
+  async function persistWebhook(value: string): Promise<void> {
+    setError(null);
+    setInfo(null);
+    if (value.length > 0 && !isValidWebhookUrl(value)) {
+      setError(
+        "Webhook URL must start with https:// (http:// is allowed only for localhost).",
+      );
+      return;
+    }
+    setSaving(true);
+    try {
+      if (value.length === 0) {
+        await removeChromeStorage([WEBHOOK_URL_KEY]);
+      } else {
+        await writeChromeStorage({ [WEBHOOK_URL_KEY]: value });
+      }
+      setSavedUrl(value);
+      setUrl(value);
+      setInfo(
+        value.length === 0
+          ? "Webhook removed."
+          : "Webhook saved. New applications will be POSTed here.",
+      );
+    } catch (err) {
+      setError(
+        `Could not save: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function handleSave() {
+    void persistWebhook(trimmed);
+  }
+
+  function handleRemove() {
+    // Pass the empty string explicitly so we don't depend on React's
+    // setUrl batching to be visible inside the next tick — the previous
+    // setTimeout-based version closed over the old `trimmed` and could
+    // re-save the URL it was trying to clear.
+    void persistWebhook("");
+  }
+
+  async function handleTest() {
+    setError(null);
+    setInfo(null);
+    if (typeof chrome === "undefined" || !chrome.runtime?.sendMessage) {
+      setError("Extension messaging is unavailable in this context.");
+      return;
+    }
+    setTesting(true);
+    try {
+      const response = await new Promise<{
+        ok?: boolean;
+        error?: string;
+        status?: number;
+      }>((resolve) => {
+        chrome.runtime.sendMessage(
+          { type: "TEST_WEBHOOK", url: trimmed || undefined },
+          (resp) => {
+            if (chrome.runtime.lastError) {
+              resolve({ ok: false, error: chrome.runtime.lastError.message });
+              return;
+            }
+            resolve(resp ?? { ok: false, error: "No response." });
+          },
+        );
+      });
+      if (response.ok) {
+        setInfo(
+          `Test delivered successfully${
+            response.status ? ` (HTTP ${response.status})` : ""
+          }.`,
+        );
+      } else {
+        setError(`Test failed: ${response.error ?? "unknown error"}`);
+      }
+    } finally {
+      setTesting(false);
+    }
+  }
+
+  return (
+    <section className="bg-white rounded-2xl shadow-sm ring-1 ring-slate-200 p-6 space-y-5">
+      <div className="space-y-1">
+        <h2 className="text-xl font-semibold">Webhooks</h2>
+        <p className="text-sm text-slate-600">
+          Mirror every recorded application to your own URL. Use this to feed
+          your tracker into Notion, Airtable, Zapier, n8n, or any HTTP endpoint
+          that accepts JSON. The webhook fires alongside the Supabase save —
+          it is not a replacement, but a parallel sink, and it works even if
+          Supabase isn't configured.
+        </p>
+      </div>
+
+      <div className="space-y-2">
+        <label
+          htmlFor="webhook-url"
+          className="text-sm font-medium text-slate-700"
+        >
+          Webhook URL
+        </label>
+        <input
+          id="webhook-url"
+          type="url"
+          value={url}
+          onChange={(e) => setUrl(e.target.value)}
+          placeholder="https://hooks.zapier.com/hooks/catch/..."
+          autoComplete="off"
+          spellCheck={false}
+          className={`w-full px-3 py-2 rounded-lg border text-sm font-mono ${
+            looksValid
+              ? "border-slate-300 focus:border-slate-500"
+              : "border-rose-400 focus:border-rose-500"
+          } focus:outline-none focus:ring-2 focus:ring-slate-200`}
+        />
+        {!looksValid && (
+          <p className="text-xs text-rose-700">
+            URL must start with <code>https://</code> (or{" "}
+            <code>http://localhost</code> for local testing).
+          </p>
+        )}
+        <p className="text-xs text-slate-500">
+          On every application submission we POST a JSON body with{" "}
+          <code className="bg-slate-100 px-1 rounded">company</code>,{" "}
+          <code className="bg-slate-100 px-1 rounded">url</code>,{" "}
+          <code className="bg-slate-100 px-1 rounded">date</code>,{" "}
+          <code className="bg-slate-100 px-1 rounded">domain</code>, plus{" "}
+          <code className="bg-slate-100 px-1 rounded">pageTitle</code>,{" "}
+          <code className="bg-slate-100 px-1 rounded">sourceHost</code>, and{" "}
+          <code className="bg-slate-100 px-1 rounded">recordedAt</code>.
+          Delivery is fire-and-forget with an 8-second timeout.
+        </p>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-3">
+        <button
+          type="button"
+          onClick={handleSave}
+          disabled={loading || saving || !dirty || !looksValid}
+          className="px-4 py-2 rounded-lg bg-slate-800 text-white text-sm font-medium hover:bg-slate-900 disabled:opacity-50 transition"
+        >
+          {saving ? "Saving…" : "Save"}
+        </button>
+        <button
+          type="button"
+          onClick={handleTest}
+          disabled={
+            loading ||
+            testing ||
+            !looksValid ||
+            (trimmed.length === 0 && savedUrl.length === 0)
+          }
+          className="px-4 py-2 rounded-lg border border-slate-300 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 transition"
+          title="Send a synthetic application payload to verify the endpoint"
+        >
+          {testing ? "Sending…" : "Send test ping"}
+        </button>
+        {savedUrl.length > 0 && (
+          <button
+            type="button"
+            onClick={handleRemove}
+            disabled={loading || saving}
+            className="px-3 py-2 rounded-lg text-sm text-rose-700 hover:bg-rose-50 disabled:opacity-50 transition"
+          >
+            Remove webhook
+          </button>
+        )}
+      </div>
+
+      {error && (
+        <div className="text-sm text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
+          {error}
+        </div>
+      )}
+      {info && !error && (
+        <div className="text-sm text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">
+          {info}
+        </div>
+      )}
+    </section>
   );
 }
 
