@@ -41,7 +41,7 @@ import {
   fetchVaultByUserId,
   isVaultFetchConfigured,
 } from "../lib/vaultFetcher";
-import { navigate } from "../lib/playwrightWorker";
+import { navigateAndFill } from "../lib/playwrightWorker";
 
 const router: IRouter = Router();
 
@@ -51,11 +51,31 @@ router.post("/process", (req: Request, res: Response): void => {
   const body = (req.body ?? {}) as {
     target_url?: unknown;
     user_id?: unknown;
+    vault?: unknown;
+    openai_key?: unknown;
   };
 
   const targetUrl =
     typeof body.target_url === "string" ? body.target_url.trim() : "";
   const userId = typeof body.user_id === "string" ? body.user_id.trim() : "";
+  // Optional plaintext vault override. Until a passphrase delivery channel
+  // exists, the queue path can't decrypt user_vaults rows; callers that
+  // already hold plaintext (the popup, tests, future passphrase relay)
+  // can pass it directly here and the filler will use it. We hard-reject
+  // non-object types instead of silently coercing to null so callers get
+  // immediate feedback when their payload is wrong.
+  let vaultOverride: Record<string, unknown> | null = null;
+  if (body.vault !== undefined && body.vault !== null) {
+    if (typeof body.vault !== "object" || Array.isArray(body.vault)) {
+      res.status(400).json({ error: "vault must be an object when provided." });
+      return;
+    }
+    vaultOverride = body.vault as Record<string, unknown>;
+  }
+  const openaiKey =
+    typeof body.openai_key === "string" && body.openai_key.length > 0
+      ? body.openai_key
+      : process.env["OPENAI_API_KEY"] || undefined;
 
   if (!targetUrl || !isSafeTargetUrl(targetUrl)) {
     res
@@ -80,7 +100,7 @@ router.post("/process", (req: Request, res: Response): void => {
   // "processing" until a future callback marks it completed/failed.
   res.status(202).json({ accepted: true, target_url: targetUrl, user_id: userId });
 
-  void runProcessJob(req, targetUrl, userId).catch((err) => {
+  void runProcessJob(req, targetUrl, userId, vaultOverride, openaiKey).catch((err) => {
     req.log.error(
       {
         err: err instanceof Error ? err.message : String(err),
@@ -96,6 +116,8 @@ async function runProcessJob(
   req: Request,
   targetUrl: string,
   userId: string,
+  vaultOverride: Record<string, unknown> | null,
+  openaiKey: string | undefined,
 ): Promise<void> {
   await acquireJobSlot();
   try {
@@ -120,6 +142,8 @@ async function runProcessJob(
     // 1. Fetch vault. The payload is encrypted client-side; we log only
     //    metadata (presence + updated_at) so the ciphertext is never
     //    surfaced to logs or downstream callers without decryption.
+    //    The filler uses the plaintext vault override when supplied,
+    //    falling back to {} when only the encrypted row is available.
     const vaultRes = await fetchVaultByUserId(userId);
     if (!vaultRes.ok) {
       req.log.warn(
@@ -135,14 +159,21 @@ async function runProcessJob(
           updatedAt: vaultRes.row.updated_at,
           deviceId: vaultRes.row.device_id,
           ciphertextLen: vaultRes.row.payload.length,
+          hasPlaintextOverride: Boolean(vaultOverride),
         },
         "process_vault_fetched",
       );
     }
 
-    // 2. Launch + navigate. Stealth evasions are baked into the launched
-    //    Chromium via playwright-extra's plugin registration.
-    const result = await navigate(targetUrl);
+    const vaultForFiller: Record<string, unknown> = vaultOverride ?? {};
+
+    // 2. Launch, navigate, and fill. Stealth evasions are baked into the
+    //    launched Chromium via playwright-extra's plugin registration.
+    //    The filler uses locator.fill() / locator.selectOption() and
+    //    pauses on essay textareas to call OpenAI when a key is present.
+    const result = await navigateAndFill(targetUrl, vaultForFiller, {
+      ...(openaiKey ? { openaiKey } : {}),
+    });
     req.log.info(
       {
         userId,
@@ -150,6 +181,11 @@ async function runProcessJob(
         finalUrl: result.finalUrl,
         statusCode: result.statusCode,
         loadMs: result.loadMs,
+        fieldsDetected: result.fill.fieldsDetected,
+        shortFilled: result.fill.shortFilled,
+        selectsFilled: result.fill.selectsFilled,
+        essaysGenerated: result.fill.essaysGenerated,
+        essaysFailed: result.fill.essaysFailed,
       },
       "process_job_completed",
     );
