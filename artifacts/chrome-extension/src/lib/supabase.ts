@@ -28,6 +28,14 @@ export interface ApplicationRow {
   created_at?: string | null;
 }
 
+export interface UserVaultRow {
+  user_id: string;
+  payload: string;
+  iv: string;
+  device_id: string | null;
+  updated_at: string;
+}
+
 export type Database = {
   public: {
     Tables: {
@@ -38,6 +46,11 @@ export type Database = {
           created_at?: string | null;
         };
         Update: Partial<ApplicationRow>;
+      };
+      user_vaults: {
+        Row: UserVaultRow;
+        Insert: Omit<UserVaultRow, "updated_at"> & { updated_at?: string };
+        Update: Partial<UserVaultRow>;
       };
     };
   };
@@ -59,3 +72,187 @@ export function getSupabaseClient(): SupabaseClient<Database> | null {
 }
 
 export const supabase = getSupabaseClient();
+
+// ---------------------------------------------------------------------------
+// Vault sync: AES-GCM payload + REST helpers usable from the service worker.
+// The Postgres table is expected to be:
+//
+//   create table user_vaults (
+//     user_id    uuid primary key references auth.users(id) on delete cascade,
+//     payload    text not null,
+//     iv         text not null,
+//     device_id  text,
+//     updated_at timestamptz not null default now()
+//   );
+//   alter table user_vaults enable row level security;
+//   create policy "self select" on user_vaults
+//     for select using (auth.uid() = user_id);
+//   create policy "self upsert" on user_vaults
+//     for insert with check (auth.uid() = user_id);
+//   create policy "self update" on user_vaults
+//     for update using (auth.uid() = user_id) with check (auth.uid() = user_id);
+// ---------------------------------------------------------------------------
+
+export interface SupabaseRestCtx {
+  url: string;
+  anonKey: string;
+  accessToken: string;
+  userId: string;
+}
+
+const PBKDF2_ITERATIONS = 200_000;
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let s = "";
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return btoa(s);
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  const s = atob(b64);
+  const out = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+  return out;
+}
+
+export async function deriveVaultKey(
+  passphrase: string,
+  salt: string,
+): Promise<CryptoKey> {
+  const enc = new TextEncoder();
+  const baseKey = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(passphrase),
+    { name: "PBKDF2" },
+    false,
+    ["deriveKey"],
+  );
+  return crypto.subtle.deriveKey(
+    {
+      name: "PBKDF2",
+      salt: enc.encode(`uv-vault:${salt}`),
+      iterations: PBKDF2_ITERATIONS,
+      hash: "SHA-256",
+    },
+    baseKey,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"],
+  );
+}
+
+export async function encryptVault(
+  plaintext: string,
+  key: CryptoKey,
+): Promise<{ payload: string; iv: string }> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ciphertext = new Uint8Array(
+    await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv },
+      key,
+      new TextEncoder().encode(plaintext),
+    ),
+  );
+  return { payload: bytesToBase64(ciphertext), iv: bytesToBase64(iv) };
+}
+
+export async function decryptVault(
+  payloadB64: string,
+  ivB64: string,
+  key: CryptoKey,
+): Promise<string> {
+  const ct = base64ToBytes(payloadB64);
+  const iv = base64ToBytes(ivB64);
+  const pt = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: iv as BufferSource },
+    key,
+    ct as BufferSource,
+  );
+  return new TextDecoder().decode(pt);
+}
+
+export interface UpsertResult {
+  ok: boolean;
+  row?: UserVaultRow;
+  error?: string;
+}
+
+export async function upsertUserVault(
+  ctx: SupabaseRestCtx,
+  encrypted: { payload: string; iv: string },
+  deviceId: string | null,
+): Promise<UpsertResult> {
+  const url = `${ctx.url}/rest/v1/user_vaults?on_conflict=user_id`;
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: "POST",
+      headers: {
+        apikey: ctx.anonKey,
+        Authorization: `Bearer ${ctx.accessToken}`,
+        "Content-Type": "application/json",
+        Prefer: "return=representation,resolution=merge-duplicates",
+      },
+      body: JSON.stringify({
+        user_id: ctx.userId,
+        payload: encrypted.payload,
+        iv: encrypted.iv,
+        device_id: deviceId,
+        updated_at: new Date().toISOString(),
+      }),
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    return {
+      ok: false,
+      error: `user_vaults upsert failed (${res.status}): ${text.slice(0, 240)}`,
+    };
+  }
+  const rows = (await res.json().catch(() => [])) as UserVaultRow[];
+  return { ok: true, row: rows?.[0] };
+}
+
+export interface FetchVaultResult {
+  ok: boolean;
+  row?: UserVaultRow | null;
+  error?: string;
+}
+
+export async function fetchUserVault(
+  ctx: SupabaseRestCtx,
+): Promise<FetchVaultResult> {
+  const url = `${ctx.url}/rest/v1/user_vaults?user_id=eq.${encodeURIComponent(
+    ctx.userId,
+  )}&select=*&limit=1`;
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: "GET",
+      headers: {
+        apikey: ctx.anonKey,
+        Authorization: `Bearer ${ctx.accessToken}`,
+        Accept: "application/json",
+      },
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    return {
+      ok: false,
+      error: `user_vaults fetch failed (${res.status}): ${text.slice(0, 240)}`,
+    };
+  }
+  const rows = (await res.json().catch(() => [])) as UserVaultRow[];
+  return { ok: true, row: rows?.[0] ?? null };
+}

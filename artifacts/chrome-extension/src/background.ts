@@ -1,8 +1,22 @@
+import {
+  decryptVault,
+  deriveVaultKey,
+  encryptVault,
+  fetchUserVault,
+  upsertUserVault,
+  type SupabaseRestCtx,
+} from "./lib/supabase";
+
 const VAULT_KEY = "universal_vault_data";
 const OPENAI_KEY_STORAGE = "openai_api_key";
 const ANTHROPIC_KEY_STORAGE = "anthropic_api_key";
 const PROVIDER_STORAGE = "ai_provider";
 const PORT_NAME = "uv-ai-generate";
+const VAULT_PASSPHRASE_KEY = "vault_passphrase";
+const DEVICE_ID_KEY = "uv_device_id";
+const LAST_SYNCED_AT_KEY = "uv_vault_last_synced_at";
+const LOCAL_UPDATED_AT_KEY = "uv_vault_local_updated_at";
+const LAST_SYNC_STATUS_KEY = "uv_vault_last_sync_status";
 
 const OPENAI_MODEL = "gpt-4o-mini";
 const ANTHROPIC_MODEL = "claude-3-5-haiku-latest";
@@ -370,6 +384,369 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       });
     });
   return true;
+});
+
+// --- Vault cloud sync (chrome.storage.local <-> Supabase user_vaults) ------
+// Local writes are pushed (debounce-free; vault edits are infrequent) and
+// remote rows are pulled on login + on demand. Pull suppresses the next push
+// so we don't bounce a fresh remote payload back at Supabase.
+
+interface SupabaseSession {
+  access_token?: string;
+  expires_at?: number;
+  user?: { id?: string };
+}
+
+interface SyncContext {
+  ctx: SupabaseRestCtx;
+  passphrase: string;
+  deviceId: string;
+}
+
+interface SyncSkip {
+  skipped: string;
+}
+
+interface SyncStatus {
+  at: string;
+  action: "push" | "pull";
+  ok: boolean;
+  applied?: boolean;
+  error?: string;
+  skipped?: string;
+}
+
+function recordSyncStatus(status: SyncStatus): void {
+  chrome.storage.local
+    .set({ [LAST_SYNC_STATUS_KEY]: status })
+    .catch(() => {
+      // ignore — status telemetry is best-effort
+    });
+}
+
+async function ensureDeviceId(existing: string | undefined): Promise<string> {
+  if (existing) return existing;
+  const id =
+    typeof crypto?.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `dev-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  await chrome.storage.local.set({ [DEVICE_ID_KEY]: id });
+  return id;
+}
+
+async function getSyncContext(): Promise<SyncContext | SyncSkip> {
+  if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
+    return { skipped: "Supabase is not configured" };
+  }
+  const stored = await chrome.storage.local.get([
+    SUPABASE_SESSION_KEY,
+    VAULT_PASSPHRASE_KEY,
+    DEVICE_ID_KEY,
+  ]);
+  const session = stored[SUPABASE_SESSION_KEY] as SupabaseSession | undefined;
+  if (!session?.access_token || !session.user?.id) {
+    return { skipped: "Not signed in to Supabase" };
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (session.expires_at && session.expires_at <= nowSec) {
+    return { skipped: "Supabase session expired" };
+  }
+  const passphrase = stored[VAULT_PASSPHRASE_KEY] as string | undefined;
+  if (!passphrase) {
+    return { skipped: "Vault passphrase not set" };
+  }
+  const deviceId = await ensureDeviceId(
+    stored[DEVICE_ID_KEY] as string | undefined,
+  );
+  return {
+    ctx: {
+      url: SUPABASE_URL,
+      anonKey: SUPABASE_ANON_KEY,
+      accessToken: session.access_token,
+      userId: session.user.id,
+    },
+    passphrase,
+    deviceId,
+  };
+}
+
+interface SyncResponse {
+  ok: boolean;
+  applied?: boolean;
+  error?: string;
+  skipped?: string;
+}
+
+async function pushVaultToCloud(): Promise<SyncResponse> {
+  const sync = await getSyncContext();
+  if ("skipped" in sync) {
+    const result: SyncResponse = { ok: false, skipped: sync.skipped };
+    recordSyncStatus({
+      at: new Date().toISOString(),
+      action: "push",
+      ok: false,
+      skipped: sync.skipped,
+    });
+    return result;
+  }
+  const stored = await chrome.storage.local.get([VAULT_KEY]);
+  const vault = stored[VAULT_KEY];
+  if (vault === undefined) {
+    recordSyncStatus({
+      at: new Date().toISOString(),
+      action: "push",
+      ok: false,
+      skipped: "No local vault to sync",
+    });
+    return { ok: false, skipped: "No local vault to sync" };
+  }
+  try {
+    const key = await deriveVaultKey(sync.passphrase, sync.ctx.userId);
+    const encrypted = await encryptVault(JSON.stringify(vault), key);
+    const res = await upsertUserVault(sync.ctx, encrypted, sync.deviceId);
+    if (!res.ok) {
+      recordSyncStatus({
+        at: new Date().toISOString(),
+        action: "push",
+        ok: false,
+        error: res.error,
+      });
+      return { ok: false, error: res.error };
+    }
+    if (res.row?.updated_at) {
+      // Snap LOCAL_UPDATED_AT to the row's updated_at so future pulls don't
+      // see this vault as having unsynced local edits.
+      await chrome.storage.local.set({
+        [LAST_SYNCED_AT_KEY]: res.row.updated_at,
+        [LOCAL_UPDATED_AT_KEY]: res.row.updated_at,
+      });
+    }
+    recordSyncStatus({
+      at: new Date().toISOString(),
+      action: "push",
+      ok: true,
+    });
+    return { ok: true };
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    recordSyncStatus({
+      at: new Date().toISOString(),
+      action: "push",
+      ok: false,
+      error,
+    });
+    return { ok: false, error };
+  }
+}
+
+async function pullVaultFromCloud(
+  opts: { force?: boolean } = {},
+): Promise<SyncResponse> {
+  const sync = await getSyncContext();
+  if ("skipped" in sync) {
+    recordSyncStatus({
+      at: new Date().toISOString(),
+      action: "pull",
+      ok: false,
+      skipped: sync.skipped,
+    });
+    return { ok: false, skipped: sync.skipped };
+  }
+  const res = await fetchUserVault(sync.ctx);
+  if (!res.ok) {
+    recordSyncStatus({
+      at: new Date().toISOString(),
+      action: "pull",
+      ok: false,
+      error: res.error,
+    });
+    return { ok: false, error: res.error };
+  }
+  if (!res.row) {
+    recordSyncStatus({
+      at: new Date().toISOString(),
+      action: "pull",
+      ok: true,
+      applied: false,
+      skipped: "No remote vault yet",
+    });
+    return { ok: true, applied: false, skipped: "No remote vault yet" };
+  }
+  const stored = await chrome.storage.local.get([
+    LAST_SYNCED_AT_KEY,
+    LOCAL_UPDATED_AT_KEY,
+    VAULT_KEY,
+  ]);
+  const lastSynced = stored[LAST_SYNCED_AT_KEY] as string | undefined;
+  const localUpdatedAt = stored[LOCAL_UPDATED_AT_KEY] as string | undefined;
+  const localVault = stored[VAULT_KEY];
+
+  if (
+    !opts.force &&
+    lastSynced &&
+    res.row.updated_at <= lastSynced &&
+    localVault !== undefined
+  ) {
+    recordSyncStatus({
+      at: new Date().toISOString(),
+      action: "pull",
+      ok: true,
+      applied: false,
+    });
+    return { ok: true, applied: false };
+  }
+
+  // True LWW: if there are unsynced local edits (localUpdatedAt newer than
+  // both lastSynced and remote.updated_at), the local copy wins. Push it
+  // instead of clobbering with remote.
+  const localIsNewer =
+    !opts.force &&
+    localVault !== undefined &&
+    localUpdatedAt !== undefined &&
+    (lastSynced === undefined || localUpdatedAt > lastSynced) &&
+    localUpdatedAt > res.row.updated_at;
+  if (localIsNewer) {
+    const pushed = await pushVaultToCloud();
+    recordSyncStatus({
+      at: new Date().toISOString(),
+      action: "pull",
+      ok: pushed.ok,
+      applied: false,
+      skipped: "Local vault is newer; pushed instead",
+      error: pushed.error,
+    });
+    return {
+      ok: pushed.ok,
+      applied: false,
+      skipped: "Local vault is newer; pushed instead",
+      error: pushed.error,
+    };
+  }
+
+  let plaintext: string;
+  try {
+    const key = await deriveVaultKey(sync.passphrase, sync.ctx.userId);
+    plaintext = await decryptVault(res.row.payload, res.row.iv, key);
+  } catch {
+    const error = "Decryption failed — check your vault passphrase.";
+    recordSyncStatus({
+      at: new Date().toISOString(),
+      action: "pull",
+      ok: false,
+      error,
+    });
+    return { ok: false, error };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(plaintext);
+  } catch {
+    const error = "Decrypted payload was not valid JSON.";
+    recordSyncStatus({
+      at: new Date().toISOString(),
+      action: "pull",
+      ok: false,
+      error,
+    });
+    return { ok: false, error };
+  }
+  // Atomic write: VAULT_KEY + LAST_SYNCED_AT_KEY + LOCAL_UPDATED_AT_KEY all
+  // change together, so the storage.onChanged listener can deterministically
+  // recognise this as a pull (presence of LAST_SYNCED_AT_KEY in the change
+  // batch) and skip its push.
+  await chrome.storage.local.set({
+    [VAULT_KEY]: parsed,
+    [LAST_SYNCED_AT_KEY]: res.row.updated_at,
+    [LOCAL_UPDATED_AT_KEY]: res.row.updated_at,
+  });
+  recordSyncStatus({
+    at: new Date().toISOString(),
+    action: "pull",
+    ok: true,
+    applied: true,
+  });
+  return { ok: true, applied: true };
+}
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local") return;
+
+  const sessionChange = changes[SUPABASE_SESSION_KEY];
+  if (sessionChange) {
+    const newVal = sessionChange.newValue as SupabaseSession | undefined;
+    const oldVal = sessionChange.oldValue as SupabaseSession | undefined;
+    const newToken = newVal?.access_token;
+    const oldToken = oldVal?.access_token;
+    const newUserId = newVal?.user?.id;
+    const oldUserId = oldVal?.user?.id;
+    // Trigger pull on initial login (token gained) AND on user switch
+    // (user.id changed while token remains defined).
+    const isLogin = Boolean(newToken && !oldToken);
+    const isUserSwitch =
+      Boolean(newToken) && Boolean(oldToken) && newUserId !== oldUserId;
+    if (isLogin || isUserSwitch) {
+      pullVaultFromCloud({ force: isUserSwitch }).catch(() => {
+        // silent — recordSyncStatus persists the outcome
+      });
+    }
+  }
+
+  // VAULT_KEY changes alone are user/local edits → push and bump
+  // LOCAL_UPDATED_AT_KEY. VAULT_KEY changes batched with LAST_SYNCED_AT_KEY
+  // are pull writes from this worker → skip.
+  if (changes[VAULT_KEY] && !changes[LAST_SYNCED_AT_KEY]) {
+    chrome.storage.local
+      .set({ [LOCAL_UPDATED_AT_KEY]: new Date().toISOString() })
+      .catch(() => {
+        // ignore
+      });
+    pushVaultToCloud().catch(() => {
+      // silent — recordSyncStatus persists the outcome
+    });
+  }
+});
+
+chrome.runtime.onStartup?.addListener(() => {
+  pullVaultFromCloud({ force: false }).catch(() => {
+    // silent
+  });
+});
+
+chrome.runtime.onInstalled?.addListener(() => {
+  chrome.storage.local
+    .get([DEVICE_ID_KEY])
+    .then((stored) => ensureDeviceId(stored[DEVICE_ID_KEY] as string | undefined))
+    .catch(() => {
+      // ignore
+    });
+});
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  const t = (message as { type?: string })?.type;
+  if (t === "SYNC_VAULT_PUSH") {
+    pushVaultToCloud()
+      .then(sendResponse)
+      .catch((err) => {
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    return true;
+  }
+  if (t === "SYNC_VAULT_PULL") {
+    const force = Boolean((message as { force?: boolean }).force);
+    pullVaultFromCloud({ force })
+      .then(sendResponse)
+      .catch((err) => {
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    return true;
+  }
+  return false;
 });
 
 // --- Streaming port handler (used by the in-page AI Generate button) -------
