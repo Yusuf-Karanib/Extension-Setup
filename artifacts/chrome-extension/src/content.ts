@@ -15,6 +15,10 @@ import {
 } from "@/lib/page-analysis";
 
 (() => {
+  const W = window as unknown as { __uvContentLoaded?: boolean };
+  if (W.__uvContentLoaded) return;
+  W.__uvContentLoaded = true;
+
   const STORAGE_KEY = "universal_vault_data";
   const PROCESSED_ATTR = "data-uv-processed";
   const BUTTON_ID = "uv-autofill-button";
@@ -642,16 +646,23 @@ import {
     const aria = input.getAttribute("aria-label");
     if (aria) parts.push(aria);
     const ariaLabelledBy = input.getAttribute("aria-labelledby");
-    if (ariaLabelledBy) {
+    if (input.placeholder) parts.push(input.placeholder);
+    const root = input.getRootNode() as Document | ShadowRoot;
+    const rootGetById =
+      typeof (root as Document | ShadowRoot).getElementById === "function"
+        ? (root as Document | ShadowRoot).getElementById.bind(
+            root as Document | ShadowRoot,
+          )
+        : null;
+    if (ariaLabelledBy && rootGetById) {
       ariaLabelledBy.split(/\s+/).forEach((id) => {
-        const el = document.getElementById(id);
+        const el = rootGetById(id);
         if (el?.textContent) parts.push(el.textContent);
       });
     }
-    if (input.placeholder) parts.push(input.placeholder);
     if (input.id) {
       try {
-        const label = document.querySelector(
+        const label = (root as ParentNode).querySelector(
           `label[for="${CSS.escape(input.id)}"]`,
         );
         if (label?.textContent) parts.push(label.textContent);
@@ -763,18 +774,22 @@ import {
   ): string {
     const aria = el.getAttribute("aria-label");
     if (aria?.trim()) return aria.trim();
+    const root = el.getRootNode() as Document | ShadowRoot;
     const ariaLabelledBy = el.getAttribute("aria-labelledby");
     if (ariaLabelledBy) {
       const parts: string[] = [];
       ariaLabelledBy.split(/\s+/).forEach((id) => {
-        const node = document.getElementById(id);
+        const node =
+          typeof (root as Document | ShadowRoot).getElementById === "function"
+            ? (root as Document | ShadowRoot).getElementById(id)
+            : null;
         if (node?.textContent?.trim()) parts.push(node.textContent.trim());
       });
       if (parts.length > 0) return parts.join(" ");
     }
     if (el.id) {
       try {
-        const lbl = document.querySelector(
+        const lbl = (root as ParentNode).querySelector(
           `label[for="${CSS.escape(el.id)}"]`,
         );
         if (lbl?.textContent?.trim()) return lbl.textContent.trim();
@@ -837,9 +852,256 @@ import {
     el.addEventListener("mouseleave", () => scheduleHide());
   }
 
+  const inputIframeChain = new WeakMap<Element, HTMLIFrameElement[]>();
+  const managedRoots = new Map<
+    Document | ShadowRoot,
+    {
+      hostIframe?: HTMLIFrameElement;
+      observer: MutationObserver;
+      iframeChain: HTMLIFrameElement[];
+    }
+  >();
+  const hookedIframes = new WeakSet<HTMLIFrameElement>();
+
+  function deepQueryAll(root: ParentNode, selector: string): Element[] {
+    const out: Element[] = [];
+    const visit = (node: ParentNode) => {
+      try {
+        out.push(...Array.from(node.querySelectorAll(selector)));
+      } catch {
+        return;
+      }
+      let descendants: NodeListOf<Element> | null = null;
+      try {
+        descendants = node.querySelectorAll("*");
+      } catch {
+        descendants = null;
+      }
+      descendants?.forEach((el) => {
+        const sr = (el as Element).shadowRoot;
+        if (sr && sr.mode === "open") visit(sr);
+      });
+    };
+    visit(root);
+    return out;
+  }
+
+  function getInputViewportRect(input: Element): {
+    top: number;
+    left: number;
+    right: number;
+    bottom: number;
+    width: number;
+    height: number;
+  } {
+    const rect = (input as HTMLElement).getBoundingClientRect();
+    const chain = inputIframeChain.get(input);
+    if (!chain || chain.length === 0) return rect;
+    let dx = 0;
+    let dy = 0;
+    for (const iframe of chain) {
+      if (!iframe.isConnected) return rect;
+      const off = iframe.getBoundingClientRect();
+      dx += off.left;
+      dy += off.top;
+    }
+    return {
+      top: rect.top + dy,
+      left: rect.left + dx,
+      right: rect.right + dx,
+      bottom: rect.bottom + dy,
+      width: rect.width,
+      height: rect.height,
+    };
+  }
+
+  function rootIframeChain(root: Document | ShadowRoot): HTMLIFrameElement[] {
+    const entry = managedRoots.get(root);
+    return entry ? entry.iframeChain : [];
+  }
+
+  function scanRoot(
+    root: Document | ShadowRoot,
+    iframeChain: HTMLIFrameElement[] = rootIframeChain(root),
+  ): void {
+    deepQueryAll(root, "input, textarea").forEach((el) => {
+      if (iframeChain.length > 0) inputIframeChain.set(el, iframeChain);
+      processInput(el);
+    });
+    hookSameOriginIframes(root, iframeChain);
+  }
+
+  function hookSameOriginIframes(
+    root: Document | ShadowRoot,
+    parentChain: HTMLIFrameElement[],
+  ): void {
+    deepQueryAll(root, "iframe").forEach((node) => {
+      const iframe = node as HTMLIFrameElement;
+      if (hookedIframes.has(iframe)) return;
+      let win: Window | null = null;
+      try {
+        win = iframe.contentWindow;
+      } catch {
+        return;
+      }
+      if (!win) return;
+      hookedIframes.add(iframe);
+      const childChain = [...parentChain, iframe];
+      const hookOnce = () => {
+        let innerDoc: Document | null = null;
+        let innerWin: Window | null = null;
+        try {
+          innerDoc = iframe.contentDocument;
+          innerWin = iframe.contentWindow;
+        } catch {
+          return;
+        }
+        if (!innerDoc || !innerWin) return;
+        if (
+          (innerWin as unknown as { __uvContentLoaded?: boolean })
+            .__uvContentLoaded === true
+        ) {
+          return;
+        }
+        if (managedRoots.has(innerDoc)) return;
+        observeRoot(innerDoc, iframe, childChain);
+        scanRoot(innerDoc, childChain);
+      };
+      hookOnce();
+      iframe.addEventListener("load", hookOnce);
+    });
+  }
+
+  function disconnectRoot(root: Document | ShadowRoot): void {
+    const entry = managedRoots.get(root);
+    if (!entry) return;
+    try {
+      entry.observer.disconnect();
+    } catch {
+      // ignore
+    }
+    managedRoots.delete(root);
+  }
+
+  function observeRoot(
+    root: Document | ShadowRoot,
+    hostIframe?: HTMLIFrameElement,
+    iframeChain: HTMLIFrameElement[] = hostIframe ? [hostIframe] : [],
+  ): void {
+    if (managedRoots.has(root)) return;
+
+    deepQueryAll(root, "*").forEach((el) => {
+      const sr = (el as Element).shadowRoot;
+      if (sr && sr.mode === "open") observeRoot(sr, hostIframe, iframeChain);
+    });
+
+    let scanScheduled = false;
+    const scheduleScan = () => {
+      if (scanScheduled) return;
+      scanScheduled = true;
+      const run = () => {
+        scanScheduled = false;
+        if (!managedRoots.has(root)) return;
+        scanRoot(root, iframeChain);
+      };
+      if (typeof requestIdleCallback === "function") {
+        requestIdleCallback(run, { timeout: 300 });
+      } else {
+        setTimeout(run, 150);
+      }
+    };
+
+    const handleAddedNode = (node: Node) => {
+      if (!(node instanceof Element)) return;
+      if (
+        node instanceof HTMLInputElement ||
+        node instanceof HTMLTextAreaElement ||
+        node instanceof HTMLIFrameElement
+      ) {
+        scheduleScan();
+      }
+      const sr = node.shadowRoot;
+      if (sr && sr.mode === "open") observeRoot(sr, hostIframe, iframeChain);
+      try {
+        if (node.querySelector?.("input, textarea, iframe")) scheduleScan();
+        node.querySelectorAll?.("*").forEach((el) => {
+          const inner = (el as Element).shadowRoot;
+          if (inner && inner.mode === "open") {
+            observeRoot(inner, hostIframe, iframeChain);
+          }
+        });
+      } catch {
+        // ignore
+      }
+    };
+
+    const handleRemovedNode = (node: Node) => {
+      if (!(node instanceof Element)) return;
+      const removedDocs: Array<Document | ShadowRoot> = [];
+      managedRoots.forEach((entry, managed) => {
+        if (managed === root) return;
+        if (entry.hostIframe && node.contains(entry.hostIframe)) {
+          removedDocs.push(managed);
+          return;
+        }
+        if (managed instanceof ShadowRoot && node.contains(managed.host)) {
+          removedDocs.push(managed);
+        }
+      });
+      removedDocs.forEach(disconnectRoot);
+    };
+
+    const observer = new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        if (m.type === "childList") {
+          if (m.addedNodes.length > 0) m.addedNodes.forEach(handleAddedNode);
+          if (m.removedNodes.length > 0) m.removedNodes.forEach(handleRemovedNode);
+          continue;
+        }
+        if (
+          m.type === "attributes" &&
+          (m.target instanceof HTMLInputElement ||
+            m.target instanceof HTMLTextAreaElement)
+        ) {
+          scheduleScan();
+        }
+      }
+    });
+    const target: Node =
+      root instanceof Document ? root.documentElement : (root as Node);
+    try {
+      observer.observe(target, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["id", "name", "aria-label", "placeholder"],
+      });
+    } catch {
+      // ignore (root may have been detached)
+    }
+
+    managedRoots.set(root, { hostIframe, observer, iframeChain });
+
+    if (hostIframe && root instanceof Document) {
+      const onUnload = () => disconnectRoot(root);
+      try {
+        (root.defaultView ?? hostIframe.contentWindow)?.addEventListener(
+          "pagehide",
+          onUnload,
+          { once: true },
+        );
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   function scanPage(): void {
-    const inputs = document.querySelectorAll("input, textarea");
-    inputs.forEach((el) => processInput(el));
+    scanRoot(document);
+    managedRoots.forEach((entry, root) => {
+      if (root === document) return;
+      scanRoot(root, entry.iframeChain);
+    });
   }
 
   function showButton(
@@ -879,7 +1141,7 @@ import {
     input: HTMLInputElement | HTMLTextAreaElement,
   ): void {
     if (!containerEl) return;
-    const rect = input.getBoundingClientRect();
+    const rect = getInputViewportRect(input);
     const containerHeight = 22;
     const top = rect.top + rect.height / 2 - containerHeight / 2;
     const right = window.innerWidth - rect.right + 6;
@@ -923,7 +1185,7 @@ import {
 
   function positionAiContainer(input: HTMLTextAreaElement): void {
     if (!aiContainerEl) return;
-    const rect = input.getBoundingClientRect();
+    const rect = getInputViewportRect(input);
     const top = Math.max(4, rect.top + 6);
     const right = Math.max(4, window.innerWidth - rect.right + 6);
     aiContainerEl.style.top = `${top}px`;
@@ -1058,11 +1320,17 @@ import {
   }
 
   function resetProcessing(): void {
-    document.querySelectorAll(`[${PROCESSED_ATTR}]`).forEach((el) => {
-      el.removeAttribute(PROCESSED_ATTR);
-      el.removeAttribute("data-uv-category");
-      el.removeAttribute("data-uv-field");
-      el.removeAttribute("data-uv-ai");
+    const roots: Array<Document | ShadowRoot> = [document];
+    managedRoots.forEach((_host, root) => {
+      if (!roots.includes(root)) roots.push(root);
+    });
+    roots.forEach((root) => {
+      deepQueryAll(root, `[${PROCESSED_ATTR}]`).forEach((el) => {
+        el.removeAttribute(PROCESSED_ATTR);
+        el.removeAttribute("data-uv-category");
+        el.removeAttribute("data-uv-field");
+        el.removeAttribute("data-uv-ai");
+      });
     });
   }
 
@@ -1077,53 +1345,7 @@ import {
   }
 
   function watchDom(): void {
-    let scanScheduled = false;
-    const scheduleScan = () => {
-      if (scanScheduled) return;
-      scanScheduled = true;
-      const run = () => {
-        scanScheduled = false;
-        scanPage();
-      };
-      if (typeof requestIdleCallback === "function") {
-        requestIdleCallback(run, { timeout: 300 });
-      } else {
-        setTimeout(run, 150);
-      }
-    };
-
-    const observer = new MutationObserver((mutations) => {
-      for (const m of mutations) {
-        if (m.type === "childList" && m.addedNodes.length > 0) {
-          for (const node of m.addedNodes) {
-            if (
-              node instanceof HTMLInputElement ||
-              node instanceof HTMLTextAreaElement ||
-              (node instanceof Element &&
-                node.querySelector?.("input, textarea"))
-            ) {
-              scheduleScan();
-              return;
-            }
-          }
-          continue;
-        }
-        if (
-          m.type === "attributes" &&
-          (m.target instanceof HTMLInputElement ||
-            m.target instanceof HTMLTextAreaElement)
-        ) {
-          scheduleScan();
-          return;
-        }
-      }
-    });
-    observer.observe(document.documentElement, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ["id", "name", "aria-label", "placeholder"],
-    });
+    observeRoot(document);
   }
 
   function watchViewport(): void {
