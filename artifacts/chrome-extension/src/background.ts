@@ -442,6 +442,348 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   return true; // keep the message channel open for async sendResponse
 });
 
+// --- FIND_CONTACTS + DRAFT_OUTREACH ----------------------------------------
+//
+// Two-step outreach feature surfaced in the content-script overlay:
+//   1. FIND_CONTACTS: ask the configured LLM to suggest plausible
+//      decision-makers (hiring managers / property owners / founders) for
+//      a given listing. The model has no web access, so we frame this as
+//      "suggest likely roles and, when confident, names of public
+//      figures" and always return a Google search URL the user can click
+//      through to verify. Suggestions are explicitly best-effort — the
+//      content-script UI flags them as AI-generated guesses, not
+//      confirmed contacts.
+//   2. DRAFT_OUTREACH: given a chosen contact + the listing context,
+//      draft a personalized cold email grounded in the user's vault
+//      profile. Reuses the same provider + key as the existing
+//      GENERATE_ANSWER path.
+
+type OutreachDomain = "Job" | "Rental" | "Startup";
+
+interface ContactSuggestion {
+  name: string;
+  role: string;
+  rationale: string;
+}
+
+interface FindContactsRequest {
+  type: "FIND_CONTACTS";
+  orgHint: string;
+  pageUrl: string;
+  pageTitle: string;
+  domainType: OutreachDomain;
+  requirementsText?: string;
+}
+
+interface FindContactsResponse {
+  ok: boolean;
+  contacts?: ContactSuggestion[];
+  // Always present (even on error) so the UI can offer a fallback "open
+  // a Google search yourself" button when the AI path is unavailable.
+  searchUrl?: string;
+  error?: string;
+}
+
+interface DraftOutreachRequest {
+  type: "DRAFT_OUTREACH";
+  contactName: string;
+  contactRole: string;
+  orgHint: string;
+  pageUrl: string;
+  pageTitle: string;
+  domainType: OutreachDomain;
+  requirementsText?: string;
+}
+
+function buildContactSearchUrl(req: FindContactsRequest): string {
+  const audience =
+    req.domainType === "Rental"
+      ? "property manager OR landlord OR leasing"
+      : req.domainType === "Startup"
+        ? "founder OR partner OR investor relations"
+        : "hiring manager OR recruiter";
+  const q = `"${req.orgHint}" ${audience} site:linkedin.com/in`;
+  return `https://www.google.com/search?q=${encodeURIComponent(q)}`;
+}
+
+function buildFindContactsMessages(
+  req: FindContactsRequest,
+): { role: "system" | "user"; content: string }[] {
+  const audience =
+    req.domainType === "Rental"
+      ? "property managers, landlords, or leasing agents"
+      : req.domainType === "Startup"
+        ? "founders, partners, or investor-relations contacts"
+        : "hiring managers, recruiters, or engineering leaders";
+  const system =
+    "You suggest the most likely decision-makers for a given listing. " +
+    "You do NOT have web access — only output names you are highly confident about from training data (e.g. publicly known CEOs of well-known companies). " +
+    "When unsure of a real person, return the literal string \"Unknown — search to verify\" for the name and put a precise role title (e.g. \"Engineering Manager, Frontend Platform\") in the role field. " +
+    'Output STRICT JSON with shape {"contacts":[{"name":"...","role":"...","rationale":"..."}]}. ' +
+    "Up to 3 contacts. Rationale: one sentence explaining why this person/role is likely the right contact. No prose, no markdown.";
+  const user = [
+    `Domain: ${req.domainType}`,
+    `Looking for: ${audience}`,
+    `Organization or property: ${req.orgHint}`,
+    `Page title: ${req.pageTitle}`,
+    `Page URL: ${req.pageUrl}`,
+    req.requirementsText
+      ? `\nRequirements / description excerpt:\n${req.requirementsText.slice(0, 1500)}`
+      : "",
+    "",
+    'Return STRICT JSON: {"contacts":[{"name":"...","role":"...","rationale":"..."}]}',
+  ]
+    .filter(Boolean)
+    .join("\n");
+  return [
+    { role: "system", content: system },
+    { role: "user", content: user },
+  ];
+}
+
+function parseContactsJson(text: string): ContactSuggestion[] | null {
+  if (!text) return null;
+  // Models occasionally wrap JSON in markdown fences despite "no
+  // markdown" in the prompt. Strip them defensively.
+  const cleaned = text
+    .replace(/^\s*```(?:json)?\s*/i, "")
+    .replace(/```\s*$/i, "")
+    .trim();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object") return null;
+  const arr = (parsed as { contacts?: unknown }).contacts;
+  if (!Array.isArray(arr)) return null;
+  const out: ContactSuggestion[] = [];
+  for (const item of arr.slice(0, 3)) {
+    if (!item || typeof item !== "object") continue;
+    const o = item as Record<string, unknown>;
+    const name = String(o.name ?? "").trim().slice(0, 200);
+    const role = String(o.role ?? "").trim().slice(0, 200);
+    const rationale = String(o.rationale ?? "").trim().slice(0, 400);
+    if (!name && !role) continue;
+    out.push({
+      name: name || "Unknown — search to verify",
+      role: role || "Decision-maker",
+      rationale,
+    });
+  }
+  return out.length > 0 ? out : null;
+}
+
+// OpenAI variant of callOpenAiOnce that requests JSON-mode. Anthropic
+// doesn't expose a structured JSON mode on /v1/messages so we rely on
+// the "STRICT JSON" instruction + parseContactsJson's fence-stripping.
+async function callOpenAiJsonOnce(
+  apiKey: string,
+  messages: { role: "system" | "user"; content: string }[],
+): Promise<GenerateAnswerResponse> {
+  const res = await fetch("https://api.openai.com/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model: OPENAI_MODEL,
+      temperature: 0.4,
+      response_format: { type: "json_object" },
+      messages,
+    }),
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    return {
+      ok: false,
+      error: `OpenAI request failed (${res.status}): ${text.slice(0, 240)}`,
+    };
+  }
+  const json = (await res.json()) as {
+    choices?: { message?: { content?: string } }[];
+  };
+  const text = json.choices?.[0]?.message?.content?.trim();
+  if (!text) return { ok: false, error: "OpenAI returned an empty response." };
+  return { ok: true, text };
+}
+
+async function findContactsOnce(
+  req: FindContactsRequest,
+): Promise<FindContactsResponse> {
+  beginGeneration();
+  const searchUrl = buildContactSearchUrl(req);
+  try {
+    const { provider, apiKey } = await loadCredentialsAndProfile();
+    if (!apiKey) {
+      return { ok: false, error: missingKeyError(provider), searchUrl };
+    }
+    const messages = buildFindContactsMessages(req);
+    const raw =
+      provider === "anthropic"
+        ? await callAnthropicOnce(apiKey, messages)
+        : await callOpenAiJsonOnce(apiKey, messages);
+    if (!raw.ok || !raw.text) {
+      return {
+        ok: false,
+        error: raw.error ?? "Empty response from model.",
+        searchUrl,
+      };
+    }
+    const contacts = parseContactsJson(raw.text);
+    if (!contacts) {
+      return {
+        ok: false,
+        error: "Couldn't parse contact suggestions from the model output.",
+        searchUrl,
+      };
+    }
+    return { ok: true, contacts, searchUrl };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+      searchUrl,
+    };
+  } finally {
+    endGeneration();
+  }
+}
+
+function buildDraftOutreachMessages(
+  req: DraftOutreachRequest,
+  profileText: string,
+): { role: "system" | "user"; content: string }[] {
+  const style =
+    req.domainType === "Rental"
+      ? "rental inquiry / tour request — warm but professional"
+      : req.domainType === "Startup"
+        ? "investor or partner introduction — confident, specific, brief"
+        : "candidate outreach — warm, specific, low-pressure ask";
+  const system =
+    "You write concise, personalized cold-outreach emails (3–5 sentences, ~80–140 words). " +
+    "Match the sender's voice based on their profile. " +
+    "Tie 1–2 specific points from the sender's profile to specific details from the listing. " +
+    "Do NOT invent facts not present in the profile. " +
+    "Output ONLY the email body — no subject line, no \"Hi [Name]\" salutation placeholder substitutions like \"[Your Name]\", no markdown, no preamble. " +
+    `Style: ${style}.`;
+  const recipientLine = req.contactRole
+    ? `${req.contactName} (${req.contactRole})`
+    : req.contactName;
+  const user = [
+    `Recipient: ${recipientLine}`,
+    `Organization or property: ${req.orgHint}`,
+    `Listing URL: ${req.pageUrl}`,
+    `Listing title: ${req.pageTitle}`,
+    req.requirementsText
+      ? `\nKey listing details:\n${req.requirementsText.slice(0, 1500)}`
+      : "",
+    "",
+    "Sender profile (JSON):",
+    profileText,
+    "",
+    "Write the email body. Open with a specific hook tying the sender to this listing; end with a soft ask for a brief conversation or next step.",
+  ]
+    .filter(Boolean)
+    .join("\n");
+  return [
+    { role: "system", content: system },
+    { role: "user", content: user },
+  ];
+}
+
+async function draftOutreachOnce(
+  req: DraftOutreachRequest,
+): Promise<GenerateAnswerResponse> {
+  beginGeneration();
+  try {
+    const { provider, apiKey, profileText } = await loadCredentialsAndProfile();
+    if (!apiKey) return { ok: false, error: missingKeyError(provider) };
+    const messages = buildDraftOutreachMessages(req, profileText);
+    return provider === "anthropic"
+      ? await callAnthropicOnce(apiKey, messages)
+      : await callOpenAiOnce(apiKey, messages);
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    endGeneration();
+  }
+}
+
+function sanitizeOutreachDomain(d: unknown): OutreachDomain {
+  return d === "Rental" || d === "Startup" ? d : "Job";
+}
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (!message || (message as { type?: string }).type !== "FIND_CONTACTS") {
+    return false;
+  }
+  const req = message as Partial<FindContactsRequest>;
+  const sanitized: FindContactsRequest = {
+    type: "FIND_CONTACTS",
+    orgHint:
+      String(req.orgHint ?? "").trim().slice(0, 200) ||
+      "(unknown organization)",
+    pageUrl: String(req.pageUrl ?? "").slice(0, 500),
+    pageTitle: String(req.pageTitle ?? "").slice(0, 300),
+    domainType: sanitizeOutreachDomain(req.domainType),
+    requirementsText:
+      typeof req.requirementsText === "string"
+        ? req.requirementsText.slice(0, 4000)
+        : undefined,
+  };
+  findContactsOnce(sanitized)
+    .then(sendResponse)
+    .catch((err) => {
+      sendResponse({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+  return true;
+});
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (!message || (message as { type?: string }).type !== "DRAFT_OUTREACH") {
+    return false;
+  }
+  const req = message as Partial<DraftOutreachRequest>;
+  const contactName = String(req.contactName ?? "").trim().slice(0, 200);
+  if (!contactName) {
+    sendResponse({ ok: false, error: "Contact name is required." });
+    return false;
+  }
+  const sanitized: DraftOutreachRequest = {
+    type: "DRAFT_OUTREACH",
+    contactName,
+    contactRole: String(req.contactRole ?? "").trim().slice(0, 200),
+    orgHint:
+      String(req.orgHint ?? "").trim().slice(0, 200) ||
+      "(unknown organization)",
+    pageUrl: String(req.pageUrl ?? "").slice(0, 500),
+    pageTitle: String(req.pageTitle ?? "").slice(0, 300),
+    domainType: sanitizeOutreachDomain(req.domainType),
+    requirementsText:
+      typeof req.requirementsText === "string"
+        ? req.requirementsText.slice(0, 4000)
+        : undefined,
+  };
+  draftOutreachOnce(sanitized)
+    .then(sendResponse)
+    .catch((err) => {
+      sendResponse({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+  return true;
+});
+
 // --- Application tracking (Kanban) -----------------------------------------
 // Insert a new row into Supabase `applications` whenever a content script
 // detects a form submission on a target domain.
