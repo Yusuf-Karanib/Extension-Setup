@@ -19,6 +19,13 @@ import {
   watchCustomQA,
   type CustomQA,
 } from "@/lib/customQA";
+import {
+  isHostBlacklisted,
+  loadPrivacySettings,
+  watchPrivacySettings,
+  type PrivacySettings,
+  type SensitiveCategory,
+} from "@/lib/privacy";
 
 (() => {
   const W = window as unknown as { __uvContentLoaded?: boolean };
@@ -399,6 +406,76 @@ import {
   let labelEl: HTMLSpanElement | null = null;
   let containerEl: HTMLDivElement | null = null;
   let hideTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // Privacy & Security state. `extensionDisabled` is set true when the
+  // current host matches the user's domain blacklist — every entry point
+  // (scanPage, processInput, autoFillAllMatched, AI button) checks it and
+  // bails out so we do nothing on banking/medical/etc. sites the user has
+  // marked off-limits. `excludedSensitive` is the per-category opt-out
+  // (SSN, demographics) — those fields are detected but skipped.
+  let extensionDisabled = false;
+  let excludedSensitive: Set<SensitiveCategory> = new Set();
+  // Until the first applyPrivacy() resolves we don't know whether the host
+  // is blacklisted. Bias toward OFF in that window so message handlers
+  // and submission listeners (registered at module load, before init()
+  // resolves) can't accidentally act on a blacklisted host.
+  let privacyLoaded = false;
+
+  /** True when the extension must NOT act on this input — either because
+   *  the whole host is blacklisted, the privacy state hasn't loaded yet,
+   *  or the input is in a sensitive category the user has opted out of.
+   *  Centralized so every UI entry point (button, AI, ghost, click,
+   *  message, submit telemetry) can check the same predicate. */
+  function isPrivacyBlockedForInput(
+    input: HTMLInputElement | HTMLTextAreaElement | null,
+  ): boolean {
+    if (!privacyLoaded) return true;
+    if (extensionDisabled) return true;
+    if (!input) return false;
+    const sens = getSensitiveCategory(input);
+    return sens !== null && excludedSensitive.has(sens);
+  }
+
+  // Patterns that recognize sensitive question labels regardless of which
+  // vault category they appear in. These are checked BEFORE the regular
+  // FIELD_PATTERNS match so an opted-out user never sees a button, ghost
+  // suggestion, or AI prompt for an SSN / demographic field even if a
+  // generic "name"-like pattern would otherwise have matched.
+  const SENSITIVE_PATTERNS: Array<{
+    category: SensitiveCategory;
+    patterns: RegExp[];
+  }> = [
+    {
+      category: "ssn",
+      patterns: [
+        /\bsocial[\s_-]?security\b/i,
+        /\bssn\b/i,
+        /\bsoc\.?[\s_-]?sec\b/i,
+        /\btax[\s_-]?(id|identification)\b/i,
+        /\bitin\b/i,
+      ],
+    },
+    {
+      category: "demographics",
+      patterns: [
+        /\b(eeo|eeoc)\b/i,
+        /\bequal[\s_-]?employment\b/i,
+        /\bequal[\s_-]?opportunity\b/i,
+        // `latin[oa]` (no `?`) so "Latin America" placeholders don't
+        // false-positive — only "latina"/"latino"/"latinx" do.
+        /\b(race|ethnicity|ethnic[\s_-]?origin|hispanic|latin[oax])\b/i,
+        /\bgender(?:[\s_-]?identity)?\b/i,
+        /\bpronouns?\b/i,
+        /\bsexual[\s_-]?orientation\b/i,
+        /\bveteran(?:[\s_-]?status)?\b/i,
+        /\bdisabilit(y|ies|ied)\b/i,
+        /\bdemographic/i,
+        /\bself[\s_-]?identif/i,
+        /\btransgender\b/i,
+        /\bnative[\s_-]?american\b/i,
+      ],
+    },
+  ];
 
   // Ghost-text autocomplete: a single shared overlay floats above the
   // focused input and renders the suggested vault value as gray "ghost"
@@ -849,9 +926,36 @@ import {
     ).trim();
   }
 
+  /** Test the input's accessible label/name/placeholder/etc against the
+   *  sensitive-question patterns. Returns the matching category or null. */
+  function getSensitiveCategory(
+    input: HTMLInputElement | HTMLTextAreaElement,
+  ): SensitiveCategory | null {
+    const signals = getInputSignals(input);
+    if (!signals) return null;
+    for (const group of SENSITIVE_PATTERNS) {
+      for (const re of group.patterns) {
+        if (re.test(signals)) return group.category;
+      }
+    }
+    return null;
+  }
+
   function processInput(el: Element): void {
+    if (extensionDisabled) return;
     if (!isFillableInput(el)) return;
     if (el.hasAttribute(PROCESSED_ATTR)) return;
+
+    // Sensitive-field gate: SSN, demographics, etc. If the user has opted
+    // out of this category in Options → Privacy & Security, mark the
+    // field processed-but-excluded and skip every code path below — no
+    // autofill, no ghost suggestion, no AI button.
+    const sensitive = getSensitiveCategory(el);
+    if (sensitive && excludedSensitive.has(sensitive)) {
+      el.setAttribute(PROCESSED_ATTR, "excluded-sensitive");
+      el.setAttribute("data-uv-sensitive", sensitive);
+      return;
+    }
 
     // Open-ended textareas: user-authored Q&A beats AI generation when the
     // saved question matches; otherwise fall back to the AI-button flow.
@@ -1494,6 +1598,7 @@ import {
   }
 
   function scanPage(): void {
+    if (extensionDisabled) return;
     scanRoot(document);
     managedRoots.forEach((entry, root) => {
       if (root === document) return;
@@ -1507,6 +1612,10 @@ import {
     value: string,
   ): void {
     if (!containerEl || !labelEl) return;
+    // Re-check at show-time — listeners attached before the user toggled
+    // the privacy setting must not leak UI for blacklisted hosts or
+    // newly-excluded sensitive fields.
+    if (isPrivacyBlockedForInput(input)) return;
     cancelHide();
     activeInput = input;
     activeMatch = match;
@@ -1558,6 +1667,7 @@ import {
 
   function showAiButton(input: HTMLTextAreaElement): void {
     if (!aiContainerEl) return;
+    if (isPrivacyBlockedForInput(input)) return;
     cancelAiHide();
     aiActiveInput = input;
     positionAiContainer(input);
@@ -1626,6 +1736,14 @@ import {
     if (typeof chrome === "undefined" || !chrome.runtime?.connect) {
       setAiButtonState("Unavailable", { error: true });
       setTimeout(resetAiButton, 2000);
+      return;
+    }
+    // Refuse AI generation on blacklisted hosts or excluded sensitive
+    // fields. The button shouldn't be visible in those cases, but a
+    // synthesized click or stale listener could still reach here.
+    if (isPrivacyBlockedForInput(input)) {
+      setAiButtonState("Disabled", { error: true });
+      setTimeout(resetAiButton, 1500);
       return;
     }
 
@@ -1991,6 +2109,7 @@ import {
    *  after the user opts in (button click) and on every subsequent page
    *  load / SPA route change. */
   function autoFillAllMatched(): number {
+    if (extensionDisabled) return 0;
     if (!autoFillEnabled) return 0;
     const roots: Array<Document | ShadowRoot> = [document];
     managedRoots.forEach((_entry, root) => {
@@ -2001,6 +2120,11 @@ import {
       deepQueryAll(root, "input, textarea").forEach((el) => {
         if (!isFillableInput(el)) return;
         if (el.value) return;
+        // Defense-in-depth: even if processInput hasn't tagged this
+        // element yet (race during SPA mounts), we still refuse to
+        // autofill an opted-out sensitive field.
+        const sens = getSensitiveCategory(el);
+        if (sens && excludedSensitive.has(sens)) return;
         const match = matchInputToField(el);
         if (!match) return;
         const value = getValueForMatch(match);
@@ -2157,7 +2281,90 @@ import {
     window.addEventListener("resize", onScrollOrResize);
   }
 
+  /** Apply the latest privacy settings to module-level state. Sets
+   *  `extensionDisabled` if the current host is blacklisted and refreshes
+   *  the per-category exclusion set. Returns true when the disabled
+   *  state actually flipped, so callers can decide whether to do a full
+   *  teardown / re-scan. */
+  /** Best-effort top-frame hostname for blacklist checks. Content scripts
+   *  run per-frame; if a banking page embeds a third-party iframe, that
+   *  iframe's content script would only see its own host. We use
+   *  `location.ancestorOrigins` (Chrome) to find the top origin and
+   *  blacklist the WHOLE tab when the top-level host is blacklisted —
+   *  matching the user's expectation of "fully disabled on this site". */
+  function getTopHost(): string {
+    try {
+      const ancestors = (location as Location & {
+        ancestorOrigins?: DOMStringList;
+      }).ancestorOrigins;
+      if (ancestors && ancestors.length > 0) {
+        const topOrigin = ancestors[ancestors.length - 1];
+        if (topOrigin) return new URL(topOrigin).hostname;
+      }
+    } catch {
+      // ignore — fall through
+    }
+    try {
+      // Same-origin top — readable; cross-origin throws.
+      return window.top?.location.hostname ?? location.hostname;
+    } catch {
+      return location.hostname;
+    }
+  }
+
+  function applyPrivacy(settings: PrivacySettings): boolean {
+    const wasDisabled = extensionDisabled;
+    const myHost = location.hostname;
+    const topHost = getTopHost();
+    extensionDisabled =
+      isHostBlacklisted(myHost, settings.domainBlacklist) ||
+      isHostBlacklisted(topHost, settings.domainBlacklist);
+    excludedSensitive = new Set(settings.excludedSensitive);
+    privacyLoaded = true;
+    return wasDisabled !== extensionDisabled;
+  }
+
+  function watchPrivacy(): void {
+    watchPrivacySettings((next) => {
+      const flipped = applyPrivacy(next);
+      if (extensionDisabled) {
+        // User just blacklisted this host (or a parent domain). Hide any
+        // visible UI immediately and stop further autofill. We don't
+        // detach existing listeners — they short-circuit on the flag.
+        try {
+          if (containerEl) containerEl.removeAttribute("data-visible");
+          if (aiContainerEl) aiContainerEl.removeAttribute("data-visible");
+          hideGhost();
+          autoFillEnabled = false;
+        } catch {
+          // ignore — hiding is best-effort
+        }
+        return;
+      }
+      // Either the host was un-blacklisted, or the sensitive-category
+      // exclusion list changed. Re-evaluate every input on the page so
+      // newly-excluded fields stop showing UI and newly-included fields
+      // start showing it.
+      resetProcessing();
+      scanPage();
+      if (flipped && autoFillEnabled) autoFillAllMatched();
+    });
+  }
+
   async function init(): Promise<void> {
+    // Privacy settings load FIRST so the domain-blacklist check can
+    // short-circuit the entire init flow before we touch the DOM. This
+    // is the user's contract: a blacklisted bank/medical/etc. host sees
+    // no DOM scanning, no UI injection, nothing.
+    const privacy = await loadPrivacySettings();
+    applyPrivacy(privacy);
+    if (extensionDisabled) {
+      // Still subscribe to changes so the user can un-blacklist a host
+      // and have us light up on the next reload (or sooner — see the
+      // watchPrivacy re-scan path).
+      watchPrivacy();
+      return;
+    }
     await Promise.all([
       loadVault(),
       loadCustomQAIntoCache(),
@@ -2175,6 +2382,7 @@ import {
     }
     watchDom();
     watchStorage();
+    watchPrivacy();
     watchNavigation();
     watchCustomQA((pairs) => {
       customQAPairs = pairs;
@@ -2305,6 +2513,14 @@ import {
   if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
     chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       const type = (message as { type?: string } | null)?.type;
+      // Hard gate: a blacklisted host (or one whose privacy state
+      // hasn't loaded yet) refuses every message — popup actions like
+      // "analyze this page" or shortcut-triggered autofill must not
+      // operate on opted-out sites.
+      if (!privacyLoaded || extensionDisabled) {
+        sendResponse({ ok: false, error: "disabled-by-privacy" });
+        return false;
+      }
       if (type === "ANALYZE_PAGE") {
         try {
           const scraped = scrapePage();
@@ -2474,6 +2690,11 @@ import {
 
   function handleSubmissionDetected(): void {
     if (submissionInFlight) return;
+    // Telemetry — including company-name extraction and sending to the
+    // tracker — must not run on blacklisted hosts. Also gate on
+    // privacyLoaded so a submit that fires before init resolves is
+    // ignored rather than recorded against a maybe-blacklisted origin.
+    if (!privacyLoaded || extensionDisabled) return;
     if (alreadyRecordedThisPage()) return;
     if (!chrome?.runtime?.sendMessage) return;
 
