@@ -3,9 +3,6 @@ import DocumentParser from "./components/DocumentParser";
 import ResumePaste from "./components/ResumePaste";
 import {
   DEFAULT_DATA,
-  loadFromStorage,
-  saveToStorage,
-  watchStorage,
   type FreelanceData,
   type JobsData,
   type RentalsData,
@@ -13,6 +10,18 @@ import {
   type TabId,
   type VaultData,
 } from "./lib/vault";
+import {
+  addPersona,
+  deletePersona,
+  getActivePersona,
+  loadPersonaState,
+  renamePersona,
+  savePersonaState,
+  setActivePersona,
+  updateActivePersonaData,
+  watchPersonaState,
+  type PersonaState,
+} from "./lib/personas";
 import {
   loadCustomQA,
   makeQAId,
@@ -94,40 +103,69 @@ function openAddField(): void {
 
 export default function Popup() {
   const [activeTab, setActiveTab] = useState<PopupTab>("jobs");
-  const [data, setData] = useState<VaultData>(DEFAULT_DATA);
+  const [personaState, setPersonaState] = useState<PersonaState | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [saveStatus, setSaveStatus] = useState<"idle" | "saving" | "saved">("idle");
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const statusTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const skipNextSave = useRef(false);
 
+  // The active persona's VaultData is the source the rest of the popup
+  // (forms, MatchScore, parsers) reads from. Switching personas swaps this
+  // out and the legacy STORAGE_KEY mirror is rewritten on save, so the
+  // content script auto-fills only the active persona's data.
+  const activePersona = personaState ? getActivePersona(personaState) : null;
+  const data: VaultData = activePersona?.data ?? DEFAULT_DATA;
+
+  /** Compatibility wrapper that lets every existing call site keep using
+   *  setData(next) / setData(prev => next) — under the hood we route the
+   *  change into the active persona via updateActivePersonaData. */
+  function setData(updater: VaultData | ((prev: VaultData) => VaultData)): void {
+    setPersonaState((prev) => {
+      if (!prev) return prev;
+      const active = getActivePersona(prev);
+      const nextData =
+        typeof updater === "function"
+          ? (updater as (p: VaultData) => VaultData)(active.data)
+          : updater;
+      return updateActivePersonaData(prev, nextData);
+    });
+  }
+
   useEffect(() => {
-    loadFromStorage().then((stored) => {
-      setData(stored);
+    loadPersonaState().then((state) => {
+      setPersonaState(state);
       setLoaded(true);
+      // First-load mirror: persist now so the legacy STORAGE_KEY reflects
+      // the (possibly migrated) active persona before the user types
+      // anything. This makes the content script work on a brand-new install
+      // even before the first edit.
+      savePersonaState(state).catch(() => {
+        // ignore — best effort
+      });
     });
   }, []);
 
-  // React to external storage updates (e.g. DocumentParser writing parsed PDF
-  // data, or the content script saving from another tab). We mark the next
-  // local-data effect as "skip" so we don't echo the change back to storage.
+  // Cross-popup / cross-tab sync. If another popup or the dashboard mutates
+  // the persona list, mirror that here without echoing back.
   useEffect(() => {
-    return watchStorage((next) => {
+    return watchPersonaState((next) => {
       skipNextSave.current = true;
-      setData(next);
+      setPersonaState(next);
     });
   }, []);
 
   useEffect(() => {
-    if (!loaded) return;
+    if (!loaded || !personaState) return;
     if (skipNextSave.current) {
       skipNextSave.current = false;
       return;
     }
     setSaveStatus("saving");
     if (saveTimer.current) clearTimeout(saveTimer.current);
+    const snapshot = personaState;
     saveTimer.current = setTimeout(async () => {
-      await saveToStorage(data);
+      await savePersonaState(snapshot);
       setSaveStatus("saved");
       if (statusTimer.current) clearTimeout(statusTimer.current);
       statusTimer.current = setTimeout(() => setSaveStatus("idle"), 1500);
@@ -135,7 +173,7 @@ export default function Popup() {
     return () => {
       if (saveTimer.current) clearTimeout(saveTimer.current);
     };
-  }, [data, loaded]);
+  }, [personaState, loaded]);
 
   function updateField<K extends TabId>(
     tab: K,
@@ -146,6 +184,59 @@ export default function Popup() {
       ...prev,
       [tab]: { ...prev[tab], [field]: value },
     }));
+  }
+
+  /** Apply a structural change to the persona list (switch active, add,
+   *  rename, delete) and persist immediately — bypassing the 400ms field
+   *  debounce. This is the isolation guarantee: switching personas must
+   *  rewrite the legacy STORAGE_KEY mirror BEFORE the user can trigger
+   *  autofill, otherwise the content script could autofill stale data
+   *  from the previous persona for up to 400ms. */
+  function commitPersonaChange(
+    next: PersonaState | null | undefined,
+  ): void {
+    if (!next) return;
+    skipNextSave.current = true; // prevent debounced effect from re-saving
+    setPersonaState(next);
+    void savePersonaState(next).catch(() => {
+      // ignore — best effort; next field edit will retry the mirror
+    });
+  }
+
+  function handleSelectPersona(id: string): void {
+    if (!personaState) return;
+    commitPersonaChange(setActivePersona(personaState, id));
+  }
+
+  function handleAddPersona(): void {
+    if (!personaState) return;
+    const name = window.prompt(
+      "Name for the new persona (e.g. 'Web Developer', 'Graphic Designer'):",
+      "",
+    );
+    if (name === null) return; // user cancelled
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    commitPersonaChange(addPersona(personaState, trimmed));
+  }
+
+  function handleRenamePersona(): void {
+    if (!personaState || !activePersona) return;
+    const name = window.prompt("Rename persona:", activePersona.name);
+    if (name === null) return;
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    commitPersonaChange(renamePersona(personaState, activePersona.id, trimmed));
+  }
+
+  function handleDeletePersona(): void {
+    if (!personaState || !activePersona) return;
+    if (personaState.personas.length <= 1) return;
+    const ok = window.confirm(
+      `Delete persona "${activePersona.name}"? Its vault data will be lost.`,
+    );
+    if (!ok) return;
+    commitPersonaChange(deletePersona(personaState, activePersona.id));
   }
 
   return (
@@ -182,6 +273,19 @@ export default function Popup() {
           </svg>
         </button>
       </header>
+
+      {/* Persona switcher: a freelancer might have separate "Web Developer"
+          and "Graphic Designer" personas with different rates and links.
+          Switching the dropdown rewrites the legacy mirror key, so the
+          content script auto-fills only the currently-active persona's
+          data on the page. */}
+      <PersonaSwitcher
+        state={personaState}
+        onSelect={handleSelectPersona}
+        onAdd={handleAddPersona}
+        onRename={handleRenamePersona}
+        onDelete={handleDeletePersona}
+      />
 
       <nav className="grid grid-cols-5 border-b border-gray-200 bg-gray-50">
         {TABS.map((tab) => {
@@ -245,6 +349,98 @@ export default function Popup() {
         Profile data stays in your browser. PDF imports use your Supabase AI parser.
       </footer>
     </div>
+  );
+}
+
+interface PersonaSwitcherProps {
+  state: PersonaState | null;
+  onSelect: (id: string) => void;
+  onAdd: () => void;
+  onRename: () => void;
+  onDelete: () => void;
+}
+
+function PersonaSwitcher({
+  state,
+  onSelect,
+  onAdd,
+  onRename,
+  onDelete,
+}: PersonaSwitcherProps) {
+  if (!state) {
+    return (
+      <div className="px-4 py-2 border-b border-gray-200 bg-white text-[11px] text-gray-400">
+        Loading personas…
+      </div>
+    );
+  }
+  const canDelete = state.personas.length > 1;
+  return (
+    <div className="px-4 py-2 border-b border-gray-200 bg-white flex items-center gap-1.5">
+      <label
+        htmlFor="uv-persona-select"
+        className="text-[10px] font-semibold text-gray-500 uppercase tracking-wider"
+      >
+        Persona
+      </label>
+      <select
+        id="uv-persona-select"
+        value={state.activePersonaId}
+        onChange={(e) => onSelect(e.target.value)}
+        className="flex-1 min-w-0 rounded-md border border-gray-200 bg-white px-2 py-1 text-xs font-medium text-gray-800 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
+        title="Switch active persona"
+      >
+        {state.personas.map((p) => (
+          <option key={p.id} value={p.id}>
+            {p.name}
+          </option>
+        ))}
+      </select>
+      <PersonaIconButton onClick={onAdd} title="Add persona">
+        <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth={2.5}>
+          <path strokeLinecap="round" strokeLinejoin="round" d="M12 4v16m8-8H4" />
+        </svg>
+      </PersonaIconButton>
+      <PersonaIconButton onClick={onRename} title="Rename persona">
+        <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth={2.5}>
+          <path strokeLinecap="round" strokeLinejoin="round" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
+        </svg>
+      </PersonaIconButton>
+      <PersonaIconButton
+        onClick={canDelete ? onDelete : undefined}
+        title={canDelete ? "Delete persona" : "Cannot delete the last persona"}
+        disabled={!canDelete}
+      >
+        <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth={2.5}>
+          <path strokeLinecap="round" strokeLinejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6M1 7h22M9 7V4a1 1 0 011-1h4a1 1 0 011 1v3" />
+        </svg>
+      </PersonaIconButton>
+    </div>
+  );
+}
+
+function PersonaIconButton({
+  children,
+  title,
+  onClick,
+  disabled,
+}: {
+  children: ReactNode;
+  title: string;
+  onClick?: () => void;
+  disabled?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      title={title}
+      aria-label={title}
+      onClick={onClick}
+      disabled={disabled}
+      className="inline-flex items-center justify-center w-7 h-7 rounded-md text-gray-500 hover:text-indigo-600 hover:bg-indigo-50 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-gray-500 transition-colors"
+    >
+      {children}
+    </button>
   );
 }
 

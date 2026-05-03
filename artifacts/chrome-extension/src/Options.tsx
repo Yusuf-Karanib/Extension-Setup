@@ -4,12 +4,16 @@ import {
   STORAGE_KEY,
   VAULT_SCHEMA_DESCRIPTION,
   VALID_TABS,
-  loadFromStorage,
   mergeWithDefaults,
-  saveToStorage,
   type TabId,
   type VaultData,
 } from "./lib/vault";
+import {
+  getActivePersona,
+  loadPersonaState,
+  savePersonaState,
+  updateActivePersonaData,
+} from "./lib/personas";
 
 // Storage keys live alongside background.ts so providers stay in sync.
 const OPENAI_KEY = "openai_api_key";
@@ -84,9 +88,24 @@ function removeChromeStorage(keys: string[]): Promise<void> {
   });
 }
 
+/** Persist `data` as the *active* persona's vault. Goes through the persona
+ *  layer so the canonical PERSONAS_KEY and the legacy STORAGE_KEY mirror
+ *  stay in sync — without this, Options edits would silently desync from
+ *  the persona list maintained by the popup. The save flow inside
+ *  savePersonaState dual-writes both keys atomically via chrome.storage.
+ *
+ *  Re-loading the latest persona state right before the write avoids
+ *  clobbering changes the popup may have made (e.g. renaming or adding
+ *  another persona) since this Options page was opened. */
 async function saveVaultStrict(data: VaultData): Promise<void> {
-  // Bypass lib/vault.ts wrapper so we can surface chrome.runtime.lastError.
-  await writeChromeStorage({ [STORAGE_KEY]: data });
+  const latest = await loadPersonaState();
+  const next = updateActivePersonaData(latest, data);
+  await savePersonaState(next);
+}
+
+async function loadActiveVault(): Promise<VaultData> {
+  const state = await loadPersonaState();
+  return getActivePersona(state).data;
 }
 
 export default function Options() {
@@ -399,7 +418,7 @@ function VaultEditorPanel() {
 
   useEffect(() => {
     let cancelled = false;
-    loadFromStorage().then((stored) => {
+    loadActiveVault().then((stored) => {
       if (cancelled) return;
       setData(stored);
       setRawText(JSON.stringify(stored, null, 2));
