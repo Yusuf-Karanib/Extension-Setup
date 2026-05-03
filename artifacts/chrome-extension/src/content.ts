@@ -42,6 +42,11 @@ import {
   PENDING_TTL_MS,
   type PendingConfirmation,
 } from "@/lib/post-submission";
+import {
+  detectProgress,
+  progressEqual,
+  type ProgressInfo,
+} from "@/lib/progress-detection";
 
 (() => {
   const W = window as unknown as { __uvContentLoaded?: boolean };
@@ -2433,6 +2438,11 @@ import {
       // a failing one must flip `dealbreakerBlocked` before any
       // auto-fill walks the new page's inputs.
       setTimeout(() => evaluateDealbreakers(), 250);
+      // Re-evaluate the progress HUD on each nav. Workday's "Next"
+      // pushes a new history entry, Greenhouse swaps in place — we
+      // catch the latter via the MutationObserver, but a stale HUD
+      // from the previous URL must clear immediately on nav.
+      setTimeout(() => evaluateProgress(), 300);
       // SPA route changes are how Workday/Greenhouse reach their
       // success page — re-scan for post-submission confirmation
       // on every nav so we patch the row even without a full reload.
@@ -2645,6 +2655,12 @@ import {
           // extension UI, including the warning chrome.
           teardownDealbreakerBanner();
           dealbreakerBlocked = false;
+          // Same-host disable must also tear down the progress HUD
+          // so a blacklisted page retains zero extension UI — and
+          // disconnect the body-scope MutationObserver so we stop
+          // paying its rAF + scrapePage cost on a blacklisted host.
+          teardownProgressHud();
+          disconnectProgressObserver();
         } catch {
           // ignore — hiding is best-effort
         }
@@ -2658,6 +2674,12 @@ import {
       // Re-check dealbreakers — a host that was un-blacklisted
       // might now need its banner restored.
       evaluateDealbreakers();
+      // Same for the progress HUD — re-light it on un-blacklist
+      // (or on a category change that flips the page to "jobs").
+      // Re-attach the observer too: disconnectProgressObserver()
+      // ran when the host was previously blacklisted.
+      evaluateProgress();
+      watchProgressMutations();
       scanPage();
       if (flipped && autoFillEnabled) autoFillAllMatched();
     });
@@ -2693,6 +2715,12 @@ import {
     // correct `dealbreakerBlocked` value, and BEFORE the
     // `autoFillEnabled` block below can sweep the page.
     evaluateDealbreakers();
+    // Progress HUD: piggybacks on the privacy / dealbreaker /
+    // jobs-only gates. Must run AFTER evaluateDealbreakers() so the
+    // dealbreakerBlocked check inside short-circuits correctly on
+    // a page that fails dealbreakers.
+    evaluateProgress();
+    watchProgressMutations();
     // Post-submission scan: if this page load is the ATS's Thank
     // You / Application Received landing for a recently-tracked
     // submission, patch the row with the scraped confirmation #.
@@ -3937,6 +3965,256 @@ import {
         ?.addEventListener("click", () => teardownDealbreakerBanner());
     } catch (err) {
       console.warn("[Universal Vault] dealbreaker banner failed:", err);
+    }
+  }
+
+  // -------------------------------------------------------------
+  // Progress HUD — branded, fixed-top pill that mirrors the host
+  // ATS's progress indicator. Detection is in @/lib/progress-detection
+  // so the parsing logic stays unit-testable; this section only
+  // owns rendering, lifecycle, and DOM observation.
+  // -------------------------------------------------------------
+  let progressHudHost: HTMLDivElement | null = null;
+  // Closed shadow root reference — `progressHudHost.shadowRoot` is
+  // null for closed roots, so we must keep our own handle to update
+  // the contents on every step transition.
+  let progressHudShadow: ShadowRoot | null = null;
+  let lastProgress: ProgressInfo | null = null;
+  let progressObserver: MutationObserver | null = null;
+  let progressEvalScheduled = false;
+
+  function teardownProgressHud(): void {
+    if (progressHudHost) {
+      try {
+        progressHudHost.remove();
+      } catch {
+        // ignore — host node may already be detached
+      }
+      progressHudHost = null;
+    }
+    progressHudShadow = null;
+    lastProgress = null;
+  }
+
+  /** Tear down the body-scope MutationObserver. Called from the
+   *  privacy-disable path so a blacklisted host stops paying the
+   *  per-mutation rAF + scrapePage cost. */
+  function disconnectProgressObserver(): void {
+    if (!progressObserver) return;
+    try {
+      progressObserver.disconnect();
+    } catch {
+      // ignore
+    }
+    progressObserver = null;
+  }
+
+  /** Build the HUD shadow root once. Subsequent calls only update
+   *  the live values inside the existing root — we don't want a
+   *  fresh "fade in" animation every time a step transitions. */
+  function renderProgressHud(progress: ProgressInfo): void {
+    if (!progressHudHost || !progressHudShadow) {
+      try {
+        const host = document.createElement("div");
+        // 32px top offset leaves room for any host-page sticky chrome
+        // and avoids overlapping the dealbreaker banner (which sits
+        // at top:0 with its own slide-in animation when present).
+        host.style.cssText =
+          "all: initial; position: fixed; top: 12px; left: 50%; transform: translateX(-50%); z-index: 2147483645;";
+        const root = host.attachShadow({ mode: "closed" });
+        root.innerHTML = `
+          <style>
+            @keyframes uv-hud-in {
+              from { opacity: 0; transform: translateY(-6px) scale(.98); }
+              to   { opacity: 1; transform: none; }
+            }
+            .h {
+              font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+              min-width: 280px; max-width: 420px;
+              padding: 8px 14px 10px;
+              border-radius: 12px;
+              background: linear-gradient(180deg, hsl(222 47% 9% / .96) 0%, hsl(222 47% 11% / .96) 100%);
+              border: 1px solid hsl(217 33% 20%);
+              backdrop-filter: blur(8px);
+              -webkit-backdrop-filter: blur(8px);
+              color: hsl(210 30% 96%);
+              box-shadow: 0 12px 40px -12px rgba(0,0,0,.7),
+                          0 0 0 1px hsl(198 100% 55% / .12),
+                          0 8px 24px -10px hsl(198 100% 55% / .35);
+              animation: uv-hud-in 220ms cubic-bezier(.16,1,.3,1);
+              user-select: none;
+            }
+            .row { display: flex; align-items: center; gap: 10px;
+                   font-size: 12px; line-height: 1.3; }
+            .brand {
+              flex-shrink: 0; width: 6px; height: 6px; border-radius: 50%;
+              background: hsl(160 84% 55%); box-shadow: 0 0 6px hsl(160 84% 55% / .8);
+            }
+            .step {
+              font-weight: 600; letter-spacing: .01em;
+              color: hsl(210 30% 96%);
+              white-space: nowrap;
+            }
+            .label {
+              flex: 1; min-width: 0;
+              color: hsl(215 20% 70%);
+              white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+            }
+            .pct { color: hsl(160 70% 70%); font-variant-numeric: tabular-nums;
+                   font-weight: 600; flex-shrink: 0; }
+            .bar {
+              margin-top: 7px;
+              height: 4px; border-radius: 999px;
+              background: hsl(217 33% 17%);
+              overflow: hidden; position: relative;
+            }
+            .fill {
+              height: 100%;
+              background: linear-gradient(90deg, hsl(198 100% 55%) 0%, hsl(160 84% 55%) 100%);
+              border-radius: 999px;
+              box-shadow: 0 0 8px hsl(198 100% 55% / .55);
+              transition: width 320ms cubic-bezier(.16,1,.3,1);
+            }
+          </style>
+          <div class="h" role="status" aria-live="polite">
+            <div class="row">
+              <span class="brand" aria-hidden="true"></span>
+              <span class="step"></span>
+              <span class="label"></span>
+              <span class="pct"></span>
+            </div>
+            <div class="bar" aria-hidden="true"><div class="fill"></div></div>
+          </div>
+        `;
+        const target = document.documentElement || document.body;
+        if (!target) return;
+        target.appendChild(host);
+        progressHudHost = host;
+        progressHudShadow = root;
+      } catch (err) {
+        console.warn("[Universal Vault] progress HUD failed to mount:", err);
+        return;
+      }
+    }
+    // Update text + bar via the closed-shadow-root reference we
+    // captured at mount time — `host.shadowRoot` is null for closed
+    // roots, so we MUST go through our own handle. Using textContent
+    // prevents any HTML smuggled in via the host page's step labels
+    // (e.g. a malicious careers site) from executing inside our
+    // shadow tree.
+    const root = progressHudShadow;
+    if (!root) return;
+    const stepEl = root.querySelector(".step") as HTMLElement | null;
+    const labelEl = root.querySelector(".label") as HTMLElement | null;
+    const pctEl = root.querySelector(".pct") as HTMLElement | null;
+    const fillEl = root.querySelector(".fill") as HTMLElement | null;
+    if (stepEl) {
+      stepEl.textContent = `Step ${progress.currentStep} of ${progress.totalSteps}`;
+    }
+    if (labelEl) {
+      labelEl.textContent = progress.label ? `· ${progress.label}` : "";
+    }
+    const pct = Math.round((progress.currentStep / progress.totalSteps) * 100);
+    if (pctEl) pctEl.textContent = `${pct}%`;
+    if (fillEl) fillEl.style.width = `${pct}%`;
+    progressHudHost.setAttribute(
+      "aria-label",
+      `Application progress: step ${progress.currentStep} of ${progress.totalSteps}`,
+    );
+  }
+
+  /** Idempotent — safe to call from init, watchPrivacy re-scan,
+   *  watchNavigation (SPA route change), and the MutationObserver
+   *  in watchProgressMutations. Caller is NOT responsible for the
+   *  privacy gate; this function checks it. */
+  function evaluateProgress(): void {
+    if (!privacyLoaded || extensionDisabled) {
+      teardownProgressHud();
+      disconnectProgressObserver();
+      return;
+    }
+    // Don't show progress on top of the dealbreaker banner — the
+    // form is hard-blocked anyway, so step progress is meaningless.
+    if (dealbreakerBlocked) {
+      teardownProgressHud();
+      return;
+    }
+    let category: PageCategory | null = null;
+    try {
+      category = scrapePage().category;
+    } catch {
+      // Fall through — non-fatal; we just won't show the HUD.
+    }
+    // Limit to job pages: rentals/startups apply flows rarely have
+    // multi-step progress, and showing the HUD on a generic page
+    // would be visual noise.
+    if (category !== "jobs") {
+      teardownProgressHud();
+      return;
+    }
+    let progress: ProgressInfo | null = null;
+    try {
+      progress = detectProgress(document);
+    } catch {
+      progress = null;
+    }
+    if (!progress) {
+      teardownProgressHud();
+      return;
+    }
+    // Sanity guard — detectors all clamp, but a hostile DOM that
+    // smuggles past every check shouldn't crash our render path.
+    if (
+      progress.currentStep < 1 ||
+      progress.totalSteps < 2 ||
+      progress.currentStep > progress.totalSteps
+    ) {
+      teardownProgressHud();
+      return;
+    }
+    if (progressEqual(progress, lastProgress)) return;
+    lastProgress = progress;
+    renderProgressHud(progress);
+  }
+
+  /** Schedule a single coalesced evaluateProgress() on the next
+   *  animation frame. The host page's progress indicator may flip
+   *  many DOM nodes inside one transition (Workday animates pills
+   *  + heading text), and we don't want to recompute for each. */
+  function scheduleProgressEval(): void {
+    if (progressEvalScheduled) return;
+    progressEvalScheduled = true;
+    requestAnimationFrame(() => {
+      progressEvalScheduled = false;
+      evaluateProgress();
+    });
+  }
+
+  /** Wire a body-scoped MutationObserver so step transitions that
+   *  don't trigger a navigation (Workday's in-place pill swap, the
+   *  text-scan fallback's heading rewrite) still update the HUD. */
+  function watchProgressMutations(): void {
+    if (progressObserver) return;
+    try {
+      progressObserver = new MutationObserver(() => scheduleProgressEval());
+      progressObserver.observe(document.documentElement, {
+        subtree: true,
+        childList: true,
+        characterData: true,
+        attributes: true,
+        attributeFilter: [
+          "aria-current",
+          "aria-valuenow",
+          "aria-valuemax",
+          "class",
+          "data-automation-id",
+        ],
+      });
+    } catch {
+      // MutationObserver unavailable (very rare) — HUD will still
+      // update on watchNavigation events; we just lose in-place
+      // step transitions for hosts that don't navigate.
+      progressObserver = null;
     }
   }
 
