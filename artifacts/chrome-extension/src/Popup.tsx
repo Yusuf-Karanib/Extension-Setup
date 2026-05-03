@@ -105,6 +105,7 @@ export default function Popup() {
   const [activeTab, setActiveTab] = useState<PopupTab>("jobs");
   const [personaState, setPersonaState] = useState<PersonaState | null>(null);
   const [loaded, setLoaded] = useState(false);
+  const [showMassSubmit, setShowMassSubmit] = useState(false);
   const [saveStatus, setSaveStatus] = useState<"idle" | "saving" | "saved">("idle");
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const statusTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -263,6 +264,16 @@ export default function Popup() {
           Tracker
         </button>
         <button
+          onClick={() => setShowMassSubmit(true)}
+          title="Mass Submit Queue"
+          className="ml-1 inline-flex items-center gap-1 text-[11px] font-medium text-white bg-white/15 hover:bg-white/25 transition-colors rounded-md px-2 py-1"
+        >
+          <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth={2.5}>
+            <path strokeLinecap="round" strokeLinejoin="round" d="M13 5l7 7-7 7M5 5l7 7-7 7" />
+          </svg>
+          Queue
+        </button>
+        <button
           onClick={openAddField}
           title="Add custom field"
           aria-label="Add custom field"
@@ -287,6 +298,14 @@ export default function Popup() {
         onDelete={handleDeletePersona}
       />
 
+      {showMassSubmit ? (
+        <MassSubmitPanel
+          vault={data}
+          vaultId={activePersona?.id ?? ""}
+          onClose={() => setShowMassSubmit(false)}
+        />
+      ) : (
+      <>
       <nav className="grid grid-cols-5 border-b border-gray-200 bg-gray-50">
         {TABS.map((tab) => {
           const isActive = activeTab === tab.id;
@@ -348,6 +367,403 @@ export default function Popup() {
       <footer className="px-4 py-2 border-t border-gray-100 bg-gray-50 text-[11px] text-gray-400 text-center">
         Profile data stays in your browser. PDF imports use your Supabase AI parser.
       </footer>
+      </>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Mass Submit Queue — paste many URLs, ship them to the cloud worker, watch
+// status. The worker fills + submits each form server-side. Server-side
+// auto-submission is intentionally aggressive; the disclaimer below makes
+// the trade-offs explicit so users opt in with full information.
+// ---------------------------------------------------------------------------
+
+interface MassSubmitPanelProps {
+  vault: VaultData;
+  vaultId: string;
+  onClose: () => void;
+}
+
+const BACKEND_URL_KEY = "mass_submit_backend_url";
+const BACKEND_TOKEN_KEY = "mass_submit_backend_token";
+const OPENAI_KEY_STORAGE = "openai_api_key";
+
+interface MassSubmitJobUrl {
+  url: string;
+  status: "queued" | "running" | "succeeded" | "failed";
+  filledFields?: number;
+  submitted?: boolean;
+  error?: string;
+  startedAt?: string;
+  finishedAt?: string;
+}
+
+interface MassSubmitJob {
+  id: string;
+  vaultId: string;
+  createdAt: string;
+  status: "queued" | "running" | "succeeded" | "failed";
+  urls: MassSubmitJobUrl[];
+}
+
+function MassSubmitPanel({ vault, vaultId, onClose }: MassSubmitPanelProps) {
+  const [backendUrl, setBackendUrl] = useState("");
+  const [savedBackendUrl, setSavedBackendUrl] = useState("");
+  const [backendToken, setBackendToken] = useState("");
+  const [savedBackendToken, setSavedBackendToken] = useState("");
+  const [openaiKey, setOpenaiKey] = useState("");
+  const [urlsText, setUrlsText] = useState("");
+  const [jobs, setJobs] = useState<MassSubmitJob[]>([]);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [info, setInfo] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (typeof chrome === "undefined" || !chrome.storage?.local) return;
+    chrome.storage.local.get(
+      [BACKEND_URL_KEY, BACKEND_TOKEN_KEY, OPENAI_KEY_STORAGE],
+      (s) => {
+        const u = (s[BACKEND_URL_KEY] as string | undefined) ?? "";
+        const tk = (s[BACKEND_TOKEN_KEY] as string | undefined) ?? "";
+        setBackendUrl(u);
+        setSavedBackendUrl(u);
+        setBackendToken(tk);
+        setSavedBackendToken(tk);
+        setOpenaiKey((s[OPENAI_KEY_STORAGE] as string | undefined) ?? "");
+      },
+    );
+  }, []);
+
+  function authHeaders(): Record<string, string> {
+    return savedBackendToken
+      ? { Authorization: `Bearer ${savedBackendToken}` }
+      : {};
+  }
+
+  // Poll for status updates whenever we have a backend URL + at least one
+  // active job. Stops polling once everything is settled.
+  useEffect(() => {
+    if (!savedBackendUrl || !vaultId) return;
+    let cancelled = false;
+    const refresh = async () => {
+      try {
+        const res = await fetch(
+          `${savedBackendUrl.replace(/\/+$/, "")}/api/mass-submit?vaultId=${encodeURIComponent(vaultId)}`,
+          { headers: authHeaders() },
+        );
+        if (!res.ok) return;
+        const data = (await res.json()) as { jobs?: MassSubmitJob[] };
+        if (!cancelled && Array.isArray(data.jobs)) setJobs(data.jobs);
+      } catch {
+        // Silent — backend may be offline; user-initiated actions surface errors.
+      }
+    };
+    void refresh();
+    const t = setInterval(refresh, 3000);
+    return () => {
+      cancelled = true;
+      clearInterval(t);
+    };
+    // savedBackendToken intentionally included so polling restarts when token changes.
+  }, [savedBackendUrl, savedBackendToken, vaultId]);
+
+  const trimmedBackend = backendUrl.trim().replace(/\/+$/, "");
+
+  function backendValid(u: string): boolean {
+    try {
+      const parsed = new URL(u);
+      return parsed.protocol === "https:" || parsed.protocol === "http:";
+    } catch {
+      return false;
+    }
+  }
+
+  async function handleSaveBackend() {
+    setError(null);
+    setInfo(null);
+    if (trimmedBackend && !backendValid(trimmedBackend)) {
+      setError("Backend URL must be a valid http:// or https:// URL.");
+      return;
+    }
+    const trimmedToken = backendToken.trim();
+    await new Promise<void>((resolve) => {
+      if (typeof chrome === "undefined" || !chrome.storage?.local) {
+        resolve();
+        return;
+      }
+      const updates: Record<string, string> = {};
+      const removes: string[] = [];
+      if (trimmedBackend.length === 0) removes.push(BACKEND_URL_KEY);
+      else updates[BACKEND_URL_KEY] = trimmedBackend;
+      if (trimmedToken.length === 0) removes.push(BACKEND_TOKEN_KEY);
+      else updates[BACKEND_TOKEN_KEY] = trimmedToken;
+      const finish = () =>
+        removes.length > 0
+          ? chrome.storage.local.remove(removes, () => resolve())
+          : resolve();
+      if (Object.keys(updates).length > 0) {
+        chrome.storage.local.set(updates, finish);
+      } else {
+        finish();
+      }
+    });
+    setSavedBackendUrl(trimmedBackend);
+    setSavedBackendToken(trimmedToken);
+    setInfo(
+      trimmedBackend.length === 0
+        ? "Backend URL cleared."
+        : "Backend URL saved.",
+    );
+  }
+
+  async function handleSubmit() {
+    setError(null);
+    setInfo(null);
+    if (!savedBackendUrl) {
+      setError("Save a backend URL first.");
+      return;
+    }
+    if (!vaultId) {
+      setError("No active persona to attach to this batch.");
+      return;
+    }
+    const urls = urlsText
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (urls.length === 0) {
+      setError("Paste one URL per line.");
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const res = await fetch(
+        `${savedBackendUrl.replace(/\/+$/, "")}/api/mass-submit`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...authHeaders(),
+          },
+          body: JSON.stringify({
+            urls,
+            vaultId,
+            vault,
+            openaiKey: openaiKey || undefined,
+          }),
+        },
+      );
+      const data = (await res.json()) as {
+        job?: MassSubmitJob;
+        error?: string;
+      };
+      if (!res.ok || !data.job) {
+        throw new Error(data.error ?? `HTTP ${res.status}`);
+      }
+      setUrlsText("");
+      setInfo(`Queued ${data.job.urls.length} URL(s).`);
+      setJobs((prev) => [data.job!, ...prev]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <div className="flex-1 overflow-y-auto p-4 space-y-4 max-h-[520px]">
+      <div className="flex items-center justify-between">
+        <h2 className="text-sm font-semibold text-slate-800">
+          Mass Submit Queue
+        </h2>
+        <button
+          type="button"
+          onClick={onClose}
+          className="text-[11px] text-slate-500 hover:text-slate-800 px-2 py-1 rounded hover:bg-slate-100"
+        >
+          ← Back
+        </button>
+      </div>
+
+      <div className="text-[11px] leading-relaxed bg-amber-50 border border-amber-200 text-amber-900 rounded-md px-3 py-2">
+        <strong>Heads up:</strong> the cloud worker fills{" "}
+        <em>and clicks submit</em> on each page. Captchas, MFA, and most
+        applicant-tracking systems will still block automation, and many
+        portals prohibit it in their terms. Use only on endpoints you own or
+        have permission to automate.
+      </div>
+
+      <div className="space-y-1">
+        <label className="text-[11px] font-semibold text-slate-600 uppercase tracking-wide">
+          Backend URL
+        </label>
+        <div className="flex gap-2">
+          <input
+            type="url"
+            value={backendUrl}
+            onChange={(e) => setBackendUrl(e.target.value)}
+            placeholder="https://your-api.replit.app"
+            className="flex-1 min-w-0 px-2 py-1.5 rounded border border-slate-300 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
+          />
+          <button
+            type="button"
+            onClick={handleSaveBackend}
+            disabled={
+              trimmedBackend === savedBackendUrl &&
+              backendToken.trim() === savedBackendToken
+            }
+            className="px-3 py-1.5 rounded bg-slate-800 text-white text-xs font-medium disabled:opacity-40 hover:bg-slate-900 transition"
+          >
+            Save
+          </button>
+        </div>
+        <input
+          type="password"
+          value={backendToken}
+          onChange={(e) => setBackendToken(e.target.value)}
+          placeholder="Bearer token (matches MASS_SUBMIT_TOKEN on backend)"
+          autoComplete="off"
+          spellCheck={false}
+          className="w-full mt-1.5 px-2 py-1.5 rounded border border-slate-300 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
+        />
+        <p className="text-[10px] text-slate-500">
+          Points at the API server that runs the Puppeteer worker. The active
+          persona's vault data and your OpenAI key (if configured) ride along
+          with each batch. Set <code>MASS_SUBMIT_TOKEN</code> on the backend
+          and paste the same value above to gate the API.
+        </p>
+      </div>
+
+      <div className="space-y-1">
+        <label className="text-[11px] font-semibold text-slate-600 uppercase tracking-wide">
+          URLs (one per line, max 20)
+        </label>
+        <textarea
+          value={urlsText}
+          onChange={(e) => setUrlsText(e.target.value)}
+          rows={5}
+          placeholder={"https://example.com/jobs/123/apply\nhttps://example.com/jobs/124/apply"}
+          className="w-full px-2 py-1.5 rounded border border-slate-300 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
+        />
+        <button
+          type="button"
+          onClick={handleSubmit}
+          disabled={submitting || !savedBackendUrl || !urlsText.trim()}
+          className="w-full px-3 py-2 rounded bg-indigo-600 text-white text-xs font-semibold hover:bg-indigo-700 disabled:opacity-40 transition"
+        >
+          {submitting ? "Queuing…" : "Send to cloud worker"}
+        </button>
+      </div>
+
+      {error && (
+        <div className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded px-2 py-1.5">
+          {error}
+        </div>
+      )}
+      {info && !error && (
+        <div className="text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 rounded px-2 py-1.5">
+          {info}
+        </div>
+      )}
+
+      <div className="space-y-2">
+        <h3 className="text-[11px] font-semibold text-slate-600 uppercase tracking-wide">
+          Recent batches
+        </h3>
+        {jobs.length === 0 && (
+          <p className="text-[11px] text-slate-400 italic">
+            No jobs yet for this persona.
+          </p>
+        )}
+        {jobs.map((job) => (
+          <MassSubmitJobCard key={job.id} job={job} />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function MassSubmitJobCard({ job }: { job: MassSubmitJob }) {
+  const [open, setOpen] = useState(false);
+  const counts = useMemo(() => {
+    const c = { ok: 0, fail: 0, run: 0, queue: 0 };
+    for (const u of job.urls) {
+      if (u.status === "succeeded") c.ok++;
+      else if (u.status === "failed") c.fail++;
+      else if (u.status === "running") c.run++;
+      else c.queue++;
+    }
+    return c;
+  }, [job.urls]);
+
+  const statusColor =
+    job.status === "running"
+      ? "text-indigo-700 bg-indigo-50 border-indigo-200"
+      : job.status === "succeeded"
+        ? "text-emerald-700 bg-emerald-50 border-emerald-200"
+        : job.status === "failed"
+          ? "text-rose-700 bg-rose-50 border-rose-200"
+          : "text-slate-600 bg-slate-50 border-slate-200";
+
+  return (
+    <div className="rounded-md border border-slate-200 bg-white">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="w-full flex items-center justify-between gap-2 px-3 py-2 text-left"
+      >
+        <div className="flex-1 min-w-0">
+          <div className="text-[11px] font-mono text-slate-500 truncate">
+            {new Date(job.createdAt).toLocaleString()}
+          </div>
+          <div className="text-xs text-slate-700">
+            {job.urls.length} URL{job.urls.length === 1 ? "" : "s"} ·{" "}
+            <span className="text-emerald-700">{counts.ok} ok</span>
+            {counts.fail > 0 && (
+              <>
+                {" · "}
+                <span className="text-rose-700">{counts.fail} failed</span>
+              </>
+            )}
+            {counts.run + counts.queue > 0 && (
+              <>
+                {" · "}
+                <span className="text-indigo-700">
+                  {counts.run + counts.queue} pending
+                </span>
+              </>
+            )}
+          </div>
+        </div>
+        <span
+          className={`text-[10px] font-semibold uppercase tracking-wide px-2 py-0.5 rounded border ${statusColor}`}
+        >
+          {job.status}
+        </span>
+      </button>
+      {open && (
+        <ul className="border-t border-slate-100 divide-y divide-slate-50">
+          {job.urls.map((u, i) => (
+            <li key={i} className="px-3 py-2 text-[11px]">
+              <div className="font-mono text-slate-700 truncate" title={u.url}>
+                {u.url}
+              </div>
+              <div className="mt-0.5 text-slate-500">
+                <span className="font-medium">{u.status}</span>
+                {typeof u.filledFields === "number" && (
+                  <> · filled {u.filledFields} field(s)</>
+                )}
+                {u.submitted && <> · submitted ✓</>}
+                {u.error && (
+                  <span className="text-rose-600"> · {u.error}</span>
+                )}
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }
