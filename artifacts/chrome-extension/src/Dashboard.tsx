@@ -1,11 +1,53 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { RealtimeChannel, SupabaseClient } from "@supabase/supabase-js";
 import {
+  getAuthedSupabaseClient,
   getSupabaseClient,
   isSupabaseConfigured,
   type ApplicationDomain,
   type ApplicationRow,
   type ApplicationStatus,
+  type Database,
+  type SubmissionQueueDomain,
+  type SubmissionQueueRow,
+  type SubmissionQueueStatus,
 } from "./lib/supabase";
+import {
+  loadExtensionSession,
+  watchExtensionSession,
+  type ExtensionSession,
+} from "./lib/extensionSession";
+
+const MASS_APPLY_MAX_BATCH = 100;
+
+const QUEUE_DOMAINS: SubmissionQueueDomain[] = [
+  "Job",
+  "Rental",
+  "Startup",
+  "Freelance",
+];
+
+const QUEUE_STATUS_META: Record<
+  SubmissionQueueStatus,
+  { label: string; chip: string }
+> = {
+  pending: {
+    label: "Pending",
+    chip: "bg-slate-100 text-slate-700 ring-slate-200",
+  },
+  processing: {
+    label: "Processing",
+    chip: "bg-blue-50 text-blue-700 ring-blue-200",
+  },
+  completed: {
+    label: "Completed",
+    chip: "bg-emerald-50 text-emerald-700 ring-emerald-200",
+  },
+  failed: {
+    label: "Failed",
+    chip: "bg-rose-50 text-rose-700 ring-rose-200",
+  },
+};
 
 const STATUSES: ApplicationStatus[] = [
   "Draft",
@@ -230,9 +272,11 @@ export default function Dashboard() {
         </div>
       </header>
 
-      <main className="max-w-[1600px] mx-auto px-6 py-6">
+      <main className="max-w-[1600px] mx-auto px-6 py-6 space-y-6">
         {state.kind === "unconfigured" && <UnconfiguredBanner />}
         {state.kind === "error" && <ErrorBanner message={state.message} onRetry={load} />}
+
+        {isSupabaseConfigured && <MassApplyPanel />}
 
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
           {STATUSES.map((status) => (
@@ -424,4 +468,543 @@ function hostname(url: string): string {
   } catch {
     return url;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Mass Apply
+//
+// Lets the user paste a list of URLs (comma- or newline-separated), drops
+// them into `submission_queue`, and renders a live status table backed by
+// Supabase Realtime. The Edge Function picks up each new row on insert and
+// dispatches it to /api/process; the worker writes status + logs back as
+// it progresses, and the postgres_changes subscription keeps the table in
+// sync without polling.
+// ---------------------------------------------------------------------------
+
+function MassApplyPanel() {
+  const [session, setSession] = useState<ExtensionSession | null>(null);
+  const [sessionLoaded, setSessionLoaded] = useState(false);
+
+  // Initial load + live updates when the popup signs in/out, plus a
+  // self-expiring timer so a long-open dashboard transitions to the
+  // signed-out state at the moment the JWT ages out (otherwise inserts
+  // and Realtime would silently start failing with no UI signal until
+  // the popup rotates the session).
+  useEffect(() => {
+    let cancelled = false;
+    let expiryTimer: ReturnType<typeof setTimeout> | null = null;
+
+    function scheduleExpiry(s: ExtensionSession | null) {
+      if (expiryTimer) {
+        clearTimeout(expiryTimer);
+        expiryTimer = null;
+      }
+      if (!s || s.expiresAtMs === null) return;
+      // setTimeout's max delay caps at ~24.8 days; if the token is
+      // somehow further out than that we just don't schedule and rely
+      // on a future re-mount or storage event.
+      const delay = s.expiresAtMs - Date.now();
+      if (delay <= 0 || delay > 2_147_483_647) return;
+      expiryTimer = setTimeout(() => {
+        if (!cancelled) setSession(null);
+      }, delay);
+    }
+
+    loadExtensionSession().then((s) => {
+      if (cancelled) return;
+      setSession(s);
+      setSessionLoaded(true);
+      scheduleExpiry(s);
+    });
+    const off = watchExtensionSession((s) => {
+      if (cancelled) return;
+      setSession(s);
+      scheduleExpiry(s);
+    });
+    return () => {
+      cancelled = true;
+      if (expiryTimer) clearTimeout(expiryTimer);
+      off();
+    };
+  }, []);
+
+  if (!sessionLoaded) {
+    return (
+      <section className="rounded-xl bg-white border border-slate-200 shadow-sm p-5">
+        <div className="h-5 w-40 bg-slate-100 rounded animate-pulse" />
+      </section>
+    );
+  }
+
+  if (!session) return <MassApplySignedOut />;
+
+  return <MassApplyAuthed session={session} />;
+}
+
+function MassApplySignedOut() {
+  return (
+    <section className="rounded-xl bg-white border border-slate-200 shadow-sm p-5">
+      <h2 className="text-base font-semibold text-slate-900 mb-1">
+        Mass Apply
+      </h2>
+      <p className="text-sm text-slate-600">
+        Sign in from the extension popup to queue applications. Once signed
+        in, paste a list of URLs here and the cloud worker will fill and
+        submit each one in turn.
+      </p>
+    </section>
+  );
+}
+
+function MassApplyAuthed({ session }: { session: ExtensionSession }) {
+  // One client per session; recreated when the user signs out and back in
+  // so a stale JWT can't keep a half-dead websocket alive.
+  const client = useMemo(
+    () => getAuthedSupabaseClient(session.accessToken),
+    [session.accessToken],
+  );
+
+  if (!client) {
+    return (
+      <section className="rounded-xl bg-white border border-amber-200 bg-amber-50 p-5 text-sm text-amber-900">
+        Supabase isn't configured for the dashboard build.
+      </section>
+    );
+  }
+
+  return (
+    <section className="rounded-xl bg-white border border-slate-200 shadow-sm">
+      <header className="px-5 py-4 border-b border-slate-100">
+        <h2 className="text-base font-semibold text-slate-900">Mass Apply</h2>
+        <p className="text-xs text-slate-500 mt-0.5">
+          Paste application URLs and the cloud worker will fill + submit
+          each one. Status updates here in real time as the worker reports
+          back.
+        </p>
+      </header>
+
+      <MassApplyForm client={client} session={session} />
+      <MassApplyQueue client={client} session={session} />
+    </section>
+  );
+}
+
+function MassApplyForm({
+  client,
+  session,
+}: {
+  client: SupabaseClient<Database>;
+  session: ExtensionSession;
+}) {
+  const [text, setText] = useState("");
+  const [domain, setDomain] = useState<SubmissionQueueDomain>("Job");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [lastQueued, setLastQueued] = useState<number | null>(null);
+
+  // Cheap parser preview so the user can see exactly which URLs the
+  // backend will receive before they click submit.
+  const parsed = useMemo(() => parseUrls(text), [text]);
+  const overLimit = parsed.urls.length > MASS_APPLY_MAX_BATCH;
+
+  async function handleSubmit() {
+    setError(null);
+    setLastQueued(null);
+    if (parsed.urls.length === 0) {
+      setError("No valid http(s) URLs found in the input.");
+      return;
+    }
+    if (overLimit) {
+      setError(
+        `Limit ${MASS_APPLY_MAX_BATCH} URLs per batch (got ${parsed.urls.length}).`,
+      );
+      return;
+    }
+    setSubmitting(true);
+    const rows: Database["public"]["Tables"]["submission_queue"]["Insert"][] =
+      parsed.urls.map((u) => ({
+        user_id: session.userId,
+        target_url: u,
+        domain_type: domain,
+      }));
+    // postgrest-js v2.105's typed `.insert()` overload occasionally
+    // collapses the values param to `never` when the calling client is
+    // typed but the table-level inference loses the row type through the
+    // builder chain. The runtime is unaffected — we cast through
+    // `unknown` so the explicitly-typed `rows` variable above is the
+    // source of truth for what's actually sent.
+    const { error: insertError } = await client
+      .from("submission_queue")
+      .insert(rows as unknown as never);
+    setSubmitting(false);
+    if (insertError) {
+      setError(insertError.message);
+      return;
+    }
+    setLastQueued(rows.length);
+    setText("");
+  }
+
+  return (
+    <div className="px-5 py-4 border-b border-slate-100 space-y-3">
+      <textarea
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        placeholder={"https://jobs.example.com/apply/123\nhttps://other.example.com/apply, https://third.example.com/apply"}
+        rows={5}
+        spellCheck={false}
+        className="w-full text-sm font-mono rounded-md border border-slate-200 bg-white px-3 py-2 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent resize-y"
+      />
+
+      <div className="flex flex-wrap items-center gap-3">
+        <label className="text-xs text-slate-600 flex items-center gap-2">
+          Domain
+          <select
+            value={domain}
+            onChange={(e) =>
+              setDomain(e.target.value as SubmissionQueueDomain)
+            }
+            className="h-8 px-2 rounded-md border border-slate-200 bg-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
+          >
+            {QUEUE_DOMAINS.map((d) => (
+              <option key={d} value={d}>
+                {d}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <div className="text-xs text-slate-500">
+          {parsed.urls.length} valid URL{parsed.urls.length === 1 ? "" : "s"}
+          {parsed.invalidCount > 0 && (
+            <span className="text-amber-600">
+              {" "}
+              · {parsed.invalidCount} ignored
+            </span>
+          )}
+          {overLimit && (
+            <span className="text-rose-600">
+              {" "}
+              · over {MASS_APPLY_MAX_BATCH} limit
+            </span>
+          )}
+        </div>
+
+        <div className="flex-1" />
+
+        <button
+          onClick={handleSubmit}
+          disabled={submitting || parsed.urls.length === 0 || overLimit}
+          className="h-9 px-4 rounded-md bg-indigo-600 text-white text-sm font-medium hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed"
+        >
+          {submitting
+            ? "Queueing…"
+            : `Queue ${parsed.urls.length || ""} URL${parsed.urls.length === 1 ? "" : "s"}`}
+        </button>
+      </div>
+
+      {error && (
+        <div className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-800">
+          {error}
+        </div>
+      )}
+      {lastQueued !== null && !error && (
+        <div className="rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800">
+          Queued {lastQueued} URL{lastQueued === 1 ? "" : "s"}. The worker
+          will pick them up shortly.
+        </div>
+      )}
+    </div>
+  );
+}
+
+function MassApplyQueue({
+  client,
+  session,
+}: {
+  client: SupabaseClient<Database>;
+  session: ExtensionSession;
+}) {
+  const [rows, setRows] = useState<SubmissionQueueRow[]>([]);
+  const [loadState, setLoadState] = useState<"loading" | "ready" | "error">(
+    "loading",
+  );
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  // Hold the channel in a ref so StrictMode's double-mount in dev doesn't
+  // leak websockets — we tear down the previous channel before opening a
+  // new one.
+  const channelRef = useRef<RealtimeChannel | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadInitial() {
+      setLoadState("loading");
+      const { data, error } = await client
+        .from("submission_queue")
+        .select("*")
+        .eq("user_id", session.userId)
+        .order("created_at", { ascending: false })
+        .limit(50);
+      if (cancelled) return;
+      if (error) {
+        setErrorMessage(error.message);
+        setLoadState("error");
+        return;
+      }
+      // Reconcile with anything Realtime delivered while the select was
+      // in flight. Without this, a row that the worker UPDATEd between
+      // subscribe and select-resolve gets overwritten by the older
+      // snapshot from the select. We keep the row with the newer
+      // updated_at on each id collision.
+      setRows((prev) => reconcileQueueRows(data ?? [], prev));
+      setLoadState("ready");
+    }
+
+    loadInitial();
+
+    // postgres_changes subscription. Filter is server-side so we don't
+    // receive other users' rows even though the schema is multi-tenant.
+    const channel = client
+      .channel(`submission_queue:${session.userId}`)
+      .on(
+        // @ts-expect-error - supabase-js type for postgres_changes is
+        // narrower than the runtime accepts (the second arg is a literal
+        // 'postgres_changes', and the typings demand a generic that we
+        // don't need here).
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "submission_queue",
+          filter: `user_id=eq.${session.userId}`,
+        },
+        (payload: {
+          eventType: "INSERT" | "UPDATE" | "DELETE";
+          new: SubmissionQueueRow | null;
+          old: SubmissionQueueRow | null;
+        }) => {
+          setRows((prev) => mergeRealtimeRow(prev, payload));
+        },
+      )
+      .subscribe();
+
+    channelRef.current = channel;
+
+    return () => {
+      cancelled = true;
+      if (channelRef.current) {
+        client.removeChannel(channelRef.current).catch(() => {});
+        channelRef.current = null;
+      }
+    };
+  }, [client, session.userId]);
+
+  if (loadState === "loading") {
+    return (
+      <div className="px-5 py-6 text-sm text-slate-500">Loading queue…</div>
+    );
+  }
+  if (loadState === "error") {
+    return (
+      <div className="px-5 py-4 text-sm text-rose-700 bg-rose-50 border-t border-rose-200">
+        Couldn't load queue: {errorMessage}
+      </div>
+    );
+  }
+  if (rows.length === 0) {
+    return (
+      <div className="px-5 py-8 text-center text-sm text-slate-400">
+        No submissions yet. Paste URLs above and click Queue to start.
+      </div>
+    );
+  }
+
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full text-sm">
+        <thead className="bg-slate-50 text-slate-500 text-[11px] uppercase tracking-wide">
+          <tr>
+            <th className="text-left font-medium px-5 py-2">URL</th>
+            <th className="text-left font-medium px-3 py-2">Domain</th>
+            <th className="text-left font-medium px-3 py-2">Status</th>
+            <th className="text-left font-medium px-3 py-2">Updated</th>
+            <th className="text-left font-medium px-5 py-2">Last log</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-slate-100">
+          {rows.map((r) => (
+            <QueueRow key={r.id} row={r} />
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function QueueRow({ row }: { row: SubmissionQueueRow }) {
+  const meta = QUEUE_STATUS_META[row.status];
+  const screenshotUrl = useMemo(
+    () => extractScreenshotUrl(row.logs),
+    [row.logs],
+  );
+  const lastLog = row.logs?.[row.logs.length - 1];
+  return (
+    <tr className="hover:bg-slate-50">
+      <td className="px-5 py-2">
+        <a
+          href={row.target_url}
+          target="_blank"
+          rel="noreferrer noopener"
+          className="text-indigo-600 hover:underline break-all"
+          title={row.target_url}
+        >
+          {hostname(row.target_url)}
+        </a>
+      </td>
+      <td className="px-3 py-2 text-slate-600 text-xs">{row.domain_type}</td>
+      <td className="px-3 py-2">
+        <span
+          className={`inline-flex items-center text-[11px] font-medium px-2 py-0.5 rounded-full ring-1 ${meta.chip}`}
+        >
+          {meta.label}
+        </span>
+      </td>
+      <td className="px-3 py-2 text-slate-500 text-xs whitespace-nowrap">
+        {formatRelative(row.updated_at)}
+      </td>
+      <td className="px-5 py-2 text-xs text-slate-600 max-w-[480px]">
+        <div className="line-clamp-2 break-words">
+          {lastLog ? lastLog.message : "—"}
+        </div>
+        {screenshotUrl && (
+          <a
+            href={screenshotUrl}
+            target="_blank"
+            rel="noreferrer noopener"
+            className="text-rose-600 hover:underline text-[11px] mt-0.5 inline-block"
+          >
+            View failure screenshot
+          </a>
+        )}
+      </td>
+    </tr>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+function parseUrls(text: string): { urls: string[]; invalidCount: number } {
+  // Split on commas, semicolons, and any whitespace (including newlines).
+  // Tolerates accidental wrapping in quotes / surrounding markdown.
+  const tokens = text
+    .split(/[\s,;]+/)
+    .map((t) => t.replace(/^["'<(\[]+|["'>)\]]+$/g, "").trim())
+    .filter(Boolean);
+  const seen = new Set<string>();
+  const urls: string[] = [];
+  let invalidCount = 0;
+  for (const t of tokens) {
+    try {
+      const u = new URL(t);
+      if (u.protocol !== "http:" && u.protocol !== "https:") {
+        invalidCount++;
+        continue;
+      }
+      const norm = u.toString();
+      if (seen.has(norm)) continue;
+      seen.add(norm);
+      urls.push(norm);
+    } catch {
+      invalidCount++;
+    }
+  }
+  return { urls, invalidCount };
+}
+
+// Merge two snapshots of submission_queue rows for the same user,
+// keeping the entry with the newer `updated_at` on each id collision.
+// Used to fold the initial select result into any Realtime events that
+// arrived before the select returned.
+function reconcileQueueRows(
+  a: SubmissionQueueRow[],
+  b: SubmissionQueueRow[],
+): SubmissionQueueRow[] {
+  const byId = new Map<string, SubmissionQueueRow>();
+  for (const r of a) byId.set(r.id, r);
+  for (const r of b) {
+    const existing = byId.get(r.id);
+    if (!existing) {
+      byId.set(r.id, r);
+      continue;
+    }
+    const aMs = Date.parse(existing.updated_at);
+    const bMs = Date.parse(r.updated_at);
+    // Prefer the newer one. Ties (same ms) keep the second source — the
+    // realtime event — since it represents the most recent server push.
+    if (Number.isFinite(bMs) && (!Number.isFinite(aMs) || bMs >= aMs)) {
+      byId.set(r.id, r);
+    }
+  }
+  return Array.from(byId.values()).sort((x, y) => {
+    const xMs = Date.parse(x.created_at);
+    const yMs = Date.parse(y.created_at);
+    return (Number.isFinite(yMs) ? yMs : 0) - (Number.isFinite(xMs) ? xMs : 0);
+  });
+}
+
+function mergeRealtimeRow(
+  prev: SubmissionQueueRow[],
+  payload: {
+    eventType: "INSERT" | "UPDATE" | "DELETE";
+    new: SubmissionQueueRow | null;
+    old: SubmissionQueueRow | null;
+  },
+): SubmissionQueueRow[] {
+  if (payload.eventType === "DELETE") {
+    const id = payload.old?.id;
+    if (!id) return prev;
+    return prev.filter((r) => r.id !== id);
+  }
+  const next = payload.new;
+  if (!next) return prev;
+  const idx = prev.findIndex((r) => r.id === next.id);
+  if (idx >= 0) {
+    const copy = prev.slice();
+    copy[idx] = next;
+    return copy;
+  }
+  // INSERT: prepend so newest sits on top, matching the initial load order.
+  return [next, ...prev];
+}
+
+// The worker writes failure screenshots into the logs array as
+//   { level: "info", message: "failure_screenshot=<url>" }
+// We surface the most recent one so the user can click straight through
+// from the row.
+function extractScreenshotUrl(
+  logs: SubmissionQueueRow["logs"],
+): string | null {
+  if (!Array.isArray(logs)) return null;
+  for (let i = logs.length - 1; i >= 0; i--) {
+    const m = logs[i]?.message ?? "";
+    const match = /^failure_screenshot=(.+)$/.exec(m);
+    if (match && match[1]) return match[1];
+  }
+  return null;
+}
+
+function formatRelative(iso: string): string {
+  const t = new Date(iso).getTime();
+  if (Number.isNaN(t)) return iso;
+  const diff = Date.now() - t;
+  const sec = Math.round(diff / 1000);
+  if (sec < 60) return `${sec}s ago`;
+  const min = Math.round(sec / 60);
+  if (min < 60) return `${min}m ago`;
+  const hr = Math.round(min / 60);
+  if (hr < 24) return `${hr}h ago`;
+  return new Date(iso).toLocaleDateString();
 }

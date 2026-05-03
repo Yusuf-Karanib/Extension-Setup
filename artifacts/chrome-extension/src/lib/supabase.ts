@@ -50,6 +50,35 @@ export interface UserVaultRow {
   updated_at: string;
 }
 
+export type SubmissionQueueStatus =
+  | "pending"
+  | "processing"
+  | "completed"
+  | "failed";
+
+export type SubmissionQueueDomain =
+  | "Job"
+  | "Rental"
+  | "Startup"
+  | "Freelance";
+
+export interface SubmissionQueueLogEntry {
+  at: string;
+  level: "info" | "warn" | "error";
+  message: string;
+}
+
+export interface SubmissionQueueRow {
+  id: string;
+  user_id: string;
+  target_url: string;
+  status: SubmissionQueueStatus;
+  domain_type: SubmissionQueueDomain;
+  logs: SubmissionQueueLogEntry[];
+  created_at: string;
+  updated_at: string;
+}
+
 export type Database = {
   public: {
     Tables: {
@@ -74,7 +103,28 @@ export type Database = {
         };
         Update: Partial<FailedMappingRow>;
       };
+      submission_queue: {
+        Row: SubmissionQueueRow;
+        Insert: {
+          id?: string;
+          user_id: string;
+          target_url: string;
+          status?: SubmissionQueueStatus;
+          domain_type: SubmissionQueueDomain;
+          logs?: SubmissionQueueLogEntry[];
+          created_at?: string;
+          updated_at?: string;
+        };
+        Update: Partial<SubmissionQueueRow>;
+      };
     };
+    // postgrest-js v12 requires these to be present (even when empty)
+    // for the typed `.insert()` overloads to resolve. Without them the
+    // Insert payload type collapses to `never`.
+    Views: Record<string, never>;
+    Functions: Record<string, never>;
+    Enums: Record<string, never>;
+    CompositeTypes: Record<string, never>;
   };
 };
 
@@ -94,6 +144,32 @@ export function getSupabaseClient(): SupabaseClient<Database> | null {
 }
 
 export const supabase = getSupabaseClient();
+
+// Per-session client used for inserts and Realtime subscriptions on tables
+// that are gated by RLS (`auth.uid() = user_id`). The shared `supabase`
+// client above is configured with `persistSession: false` and never holds
+// a JWT, so any RLS-protected operation must use a client built here.
+//
+// Returns null when Supabase is unconfigured. The caller is responsible
+// for cleanup (`client.removeAllChannels()` + `client.realtime.disconnect()`)
+// when the session ends. We deliberately do NOT cache by token: a stale
+// cached client would keep a closed websocket open after sign-out.
+export function getAuthedSupabaseClient(
+  accessToken: string,
+): SupabaseClient<Database> | null {
+  if (!isSupabaseConfigured) return null;
+  const c = createClient<Database>(SUPABASE_URL!, SUPABASE_ANON_KEY!, {
+    auth: { persistSession: false, autoRefreshToken: false },
+    global: {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    },
+  });
+  // Realtime channels run over a separate websocket and need the JWT
+  // pushed in explicitly so postgres_changes filtered by user_id won't
+  // be rejected by RLS.
+  c.realtime.setAuth(accessToken);
+  return c;
+}
 
 // ---------------------------------------------------------------------------
 // Vault sync: AES-GCM payload + REST helpers usable from the service worker.
