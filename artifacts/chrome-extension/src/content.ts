@@ -689,6 +689,13 @@ import {
         setAutoFillFlag(true);
         enqueueAutoFill(activeInput, activeValue);
         autoFillAllMatched();
+        // Mirror the TRIGGER_AUTOFILL handler — once the simulator
+        // drains, scan for empty required fields so the user gets the
+        // same "N fields require your manual input" warning whether
+        // they kicked off autofill from the in-page button or the
+        // popup keyboard shortcut. Top frame only to avoid stacking
+        // toasts when the same form is reachable from a parent doc.
+        if (window.top === window) scheduleRequiredFieldValidation();
         flashSuccess();
       }
     });
@@ -2427,6 +2434,465 @@ import {
     return filled;
   }
 
+  // -------------------------------------------------------------------------
+  // Required-field validation — after autofill executes, scan for empty
+  // "required" fields the user still needs to touch and highlight them
+  // with a pulsing orange outline + a toast saying "N fields require
+  // your manual input". Prevents the user from blindly clicking Submit
+  // on a half-filled form.
+  // -------------------------------------------------------------------------
+
+  const REQUIRED_HIGHLIGHT_STYLE_ID = "uv-required-highlight-style";
+  const REQUIRED_HIGHLIGHT_ATTR = "data-uv-required-empty";
+  let requiredHighlightTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const REQUIRED_HIGHLIGHT_CSS = `
+    @keyframes uv-required-pulse {
+      0%, 100% {
+        box-shadow:
+          0 0 0 2px rgba(249, 115, 22, 0.95),
+          0 0 0 6px rgba(249, 115, 22, 0);
+      }
+      50% {
+        box-shadow:
+          0 0 0 2px rgba(249, 115, 22, 1),
+          0 0 0 8px rgba(249, 115, 22, 0.35);
+      }
+    }
+    [${REQUIRED_HIGHLIGHT_ATTR}] {
+      outline: 2px solid #f97316 !important;
+      outline-offset: 1px !important;
+      border-color: #f97316 !important;
+      animation: uv-required-pulse 1.4s ease-in-out infinite !important;
+    }
+  `;
+
+  /** Inject keyframes + outline rule into a stylesheet scope. Document-level
+   *  CSS does NOT cross shadow boundaries — so for fields living inside
+   *  open shadow roots (custom React widgets, web components) the rule
+   *  must be re-injected into each ShadowRoot we tag. Idempotent via the
+   *  fixed style-element id. */
+  function ensureRequiredHighlightStyle(scope: Document | ShadowRoot): void {
+    const host: ParentNode =
+      scope instanceof Document
+        ? scope.head || scope.documentElement
+        : scope;
+    if (!host) return;
+    const existing =
+      scope instanceof Document
+        ? scope.getElementById(REQUIRED_HIGHLIGHT_STYLE_ID)
+        : (scope as ShadowRoot).getElementById?.(REQUIRED_HIGHLIGHT_STYLE_ID) ??
+          (scope as ParentNode).querySelector(
+            `#${REQUIRED_HIGHLIGHT_STYLE_ID}`,
+          );
+    if (existing) return;
+    const style = document.createElement("style");
+    style.id = REQUIRED_HIGHLIGHT_STYLE_ID;
+    style.textContent = REQUIRED_HIGHLIGHT_CSS;
+    host.appendChild(style);
+  }
+
+  /** Tear down all currently-pulsing highlights. Called before each new
+   *  validation pass so re-running autofill clears stale orange borders
+   *  on fields the user has since filled. */
+  function clearRequiredHighlights(): void {
+    const roots: Array<Document | ShadowRoot> = [document];
+    managedRoots.forEach((_entry, root) => {
+      if (!roots.includes(root)) roots.push(root);
+    });
+    for (const root of roots) {
+      deepQueryAll(root, `[${REQUIRED_HIGHLIGHT_ATTR}]`).forEach((el) => {
+        (el as HTMLElement).removeAttribute(REQUIRED_HIGHLIGHT_ATTR);
+      });
+    }
+  }
+
+  /** "Required" can be expressed several ways across ATS vendors:
+   *  - native `required` attribute (Greenhouse, native HTML forms)
+   *  - `aria-required="true"` (Workday, Lever, custom React widgets)
+   *  - a red asterisk in the visible label text — Workday/Greenhouse
+   *    both render this, sometimes WITHOUT the aria attribute. We also
+   *    check `aria-labelledby` for the same asterisk pattern. */
+  function isFieldMarkedRequired(el: Element): boolean {
+    if (
+      el instanceof HTMLInputElement ||
+      el instanceof HTMLTextAreaElement ||
+      el instanceof HTMLSelectElement
+    ) {
+      if (el.required) return true;
+    }
+    if (el.getAttribute("aria-required") === "true") return true;
+
+    // Resolve the field's accessible label and look for an asterisk.
+    // Scope all label lookups to the field's own root (Document OR
+    // ShadowRoot) — querying the main document for an id that lives
+    // inside a shadow tree returns nothing, so shadow-DOM forms used
+    // to silently lose their required-marking.
+    const root = el.getRootNode() as Document | ShadowRoot;
+    const labels: Element[] = [];
+    const id = (el as HTMLElement).id;
+    if (id) {
+      try {
+        const byFor = (root as ParentNode).querySelector(
+          `label[for="${CSS.escape(id)}"]`,
+        );
+        if (byFor) labels.push(byFor);
+      } catch {
+        // CSS.escape can throw on bizarre ids in very old engines — skip.
+      }
+    }
+    const wrapping = el.closest("label");
+    if (wrapping) labels.push(wrapping);
+    const labelledBy = el.getAttribute("aria-labelledby");
+    if (labelledBy) {
+      for (const ref of labelledBy.split(/\s+/).filter(Boolean)) {
+        try {
+          // ShadowRoot also implements getElementById — both branches
+          // share the call shape so we don't have to fork.
+          const node =
+            (root as Document | ShadowRoot).getElementById?.(ref) ?? null;
+          if (node) labels.push(node);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    for (const lbl of labels) {
+      // Trailing/leading "*" or a "required" sentinel are the two
+      // common patterns. We don't want to match an asterisk buried
+      // mid-sentence (e.g. footnote references), so anchor to either
+      // end or to a span/abbr child whose textContent is just "*".
+      const text = (lbl.textContent || "").trim();
+      if (/(?:^\s*\*|\*\s*$)/.test(text)) return true;
+      const star = lbl.querySelector(
+        '[class*="required" i], [aria-label="required" i], abbr[title*="required" i]',
+      );
+      if (star) return true;
+    }
+    return false;
+  }
+
+  /** Robust empty-check that handles checkboxes, radio groups, and
+   *  selects whose placeholder option has a non-empty value attribute. */
+  function isFieldEmpty(el: Element): boolean {
+    if (el instanceof HTMLInputElement) {
+      if (el.type === "checkbox") return !el.checked;
+      if (el.type === "radio") {
+        // For a radio, the GROUP is empty iff none in the group are
+        // checked. Scope to the form when one exists, else to the
+        // field's own root (Document or ShadowRoot) — falling back to
+        // `document` would miss peers inside a closed-over shadow tree.
+        if (!el.name) return !el.checked;
+        const scope: ParentNode =
+          el.form ?? (el.getRootNode() as Document | ShadowRoot);
+        try {
+          const group = scope.querySelectorAll(
+            `input[type="radio"][name="${CSS.escape(el.name)}"]`,
+          );
+          return !Array.from(group).some(
+            (r) => (r as HTMLInputElement).checked,
+          );
+        } catch {
+          return !el.checked;
+        }
+      }
+      if (el.type === "file") return el.files == null || el.files.length === 0;
+      return !el.value.trim();
+    }
+    if (el instanceof HTMLSelectElement) {
+      // Selects often have a placeholder <option value="">Select…</option>;
+      // empty `value` is the canonical "nothing chosen" signal.
+      return !el.value;
+    }
+    if (el instanceof HTMLTextAreaElement) return !el.value.trim();
+    return false;
+  }
+
+  /** Skip elements that are visually hidden, off-screen, disabled, or
+   *  not user-editable. We use bounding rect rather than offsetParent
+   *  because some libraries position fields via transforms that null
+   *  offsetParent but still render the input. */
+  function isVisibleEditable(el: Element): boolean {
+    if (
+      !(
+        el instanceof HTMLInputElement ||
+        el instanceof HTMLTextAreaElement ||
+        el instanceof HTMLSelectElement
+      )
+    ) {
+      return false;
+    }
+    if (el.disabled) return false;
+    if (
+      (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) &&
+      el.readOnly
+    ) {
+      return false;
+    }
+    // Excluded input types — submit/buttons can't be "missing input",
+    // hidden is invisible by definition.
+    if (el instanceof HTMLInputElement) {
+      const t = (el.type || "").toLowerCase();
+      if (
+        t === "hidden" ||
+        t === "submit" ||
+        t === "button" ||
+        t === "reset" ||
+        t === "image"
+      ) {
+        return false;
+      }
+    }
+    const rect = el.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) return false;
+    const cs = window.getComputedStyle(el);
+    if (cs.visibility === "hidden" || cs.display === "none") return false;
+    return true;
+  }
+
+  /** Walk every managed root + the main document looking for empty
+   *  required fields, paint them, and return how many distinct ones
+   *  are missing (radio groups counted once). */
+  function validateRequiredFields(): number {
+    if (extensionDisabled) return 0;
+    if (dealbreakerBlocked) return 0;
+    clearRequiredHighlights();
+
+    const roots: Array<Document | ShadowRoot> = [document];
+    managedRoots.forEach((_entry, root) => {
+      if (!roots.includes(root)) roots.push(root);
+    });
+
+    // Re-inject the keyframes/outline rule into every relevant scope —
+    // document.head AND each ShadowRoot — because document-level CSS
+    // does not penetrate shadow boundaries, and a field tagged inside
+    // a shadow root would otherwise carry the attribute but not pulse.
+    for (const root of roots) ensureRequiredHighlightStyle(root);
+
+    // Dedup radio groups so a 4-button "Are you authorized to work?"
+    // group registers as ONE missing field, not four.
+    const seenRadioGroups = new Set<string>();
+    let missing = 0;
+
+    for (const root of roots) {
+      deepQueryAll(root, "input, textarea, select").forEach((el) => {
+        if (!isVisibleEditable(el)) return;
+        if (!isFieldMarkedRequired(el)) return;
+        if (!isFieldEmpty(el)) return;
+
+        if (
+          el instanceof HTMLInputElement &&
+          el.type === "radio" &&
+          el.name
+        ) {
+          const formId =
+            el.form && el.form.id ? `f:${el.form.id}` : "doc";
+          const key = `${formId}::${el.name}`;
+          if (seenRadioGroups.has(key)) return;
+          seenRadioGroups.add(key);
+        }
+
+        (el as HTMLElement).setAttribute(REQUIRED_HIGHLIGHT_ATTR, "");
+        missing += 1;
+      });
+    }
+    return missing;
+  }
+
+  /** Run a validation pass once the autofill queue actually drains.
+   *
+   *  The simulator types per-keystroke, so the queue can take seconds
+   *  on long cover letters. A fixed setTimeout would either fire while
+   *  fields were mid-type (false positives) or over-wait on small
+   *  forms. Instead we tail off the live queue: chain a continuation
+   *  onto whatever the queue currently is, then settle-debounce 250ms
+   *  in case more enqueues land between the .then and the callback.
+   *  A 4s wall-clock cap protects against a wedged simulator. */
+  function scheduleRequiredFieldValidation(): void {
+    if (requiredHighlightTimer) {
+      clearTimeout(requiredHighlightTimer);
+      requiredHighlightTimer = null;
+    }
+    const session = autoFillQueue;
+    let fired = false;
+    const fire = (): void => {
+      if (fired) return;
+      fired = true;
+      if (requiredHighlightTimer) {
+        clearTimeout(requiredHighlightTimer);
+        requiredHighlightTimer = null;
+      }
+      try {
+        const missing = validateRequiredFields();
+        if (missing > 0) showRequiredFieldsToast(missing);
+      } catch (err) {
+        console.warn("[Universal Vault] required-field validation failed:", err);
+      }
+    };
+    // Wall-clock fallback first: even if the queue never resolves
+    // (shouldn't happen — every task is wrapped in .catch — but
+    // defensive), don't strand the user without the warning. We track
+    // the fallback handle separately so the queue-tail path can cancel
+    // it the moment the queue actually settles, avoiding an orphan
+    // 4-second wakeup that would no-op against the `fired` latch.
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = setTimeout(
+      fire,
+      4000,
+    );
+    requiredHighlightTimer = fallbackTimer;
+    // Queue-tail path: when the current queue settles, debounce 250ms
+    // for any straggler tasks the just-finished step may have enqueued
+    // (e.g. processInput chains for newly-mounted fields).
+    void session.finally(() => {
+      if (fired) return;
+      if (fallbackTimer) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+      requiredHighlightTimer = setTimeout(fire, 250);
+    });
+  }
+
+  /** Live un-highlight: as soon as the user types/checks/picks something
+   *  in a flagged field, drop the orange pulse on that field (and on the
+   *  whole radio group when applicable) so the UI reflects their fix
+   *  immediately rather than waiting for the next autofill pass.
+   *
+   *  Listener is delegated at the document root in capture phase so it
+   *  catches events targeting nodes inside shadow trees too — `event.target`
+   *  retargets to the shadow host outside the tree, so we use
+   *  composedPath()[0] for the real target when available. */
+  function installRequiredHighlightSelfClear(): void {
+    const handler = (event: Event): void => {
+      if (!event.isTrusted) return;
+      const path =
+        typeof event.composedPath === "function" ? event.composedPath() : [];
+      const realTarget = (path[0] as Element | undefined) ?? (event.target as Element | null);
+      if (!realTarget || !(realTarget instanceof Element)) return;
+      if (!realTarget.hasAttribute(REQUIRED_HIGHLIGHT_ATTR)) {
+        // Could be a sibling radio in the same group — un-highlight
+        // peers if any one in the group becomes checked.
+        if (
+          realTarget instanceof HTMLInputElement &&
+          realTarget.type === "radio" &&
+          realTarget.name &&
+          realTarget.checked
+        ) {
+          const scope: ParentNode =
+            realTarget.form ??
+            (realTarget.getRootNode() as Document | ShadowRoot);
+          try {
+            scope
+              .querySelectorAll(
+                `input[type="radio"][name="${CSS.escape(realTarget.name)}"][${REQUIRED_HIGHLIGHT_ATTR}]`,
+              )
+              .forEach((r) => r.removeAttribute(REQUIRED_HIGHLIGHT_ATTR));
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
+      // Re-evaluate emptiness — typing then deleting back to "" should
+      // keep the highlight; only clear when the field is genuinely no
+      // longer empty.
+      if (!isFieldEmpty(realTarget)) {
+        realTarget.removeAttribute(REQUIRED_HIGHLIGHT_ATTR);
+      }
+    };
+    document.addEventListener("input", handler, true);
+    document.addEventListener("change", handler, true);
+  }
+
+  /** Closed-shadow-DOM toast modeled on `showApplicationTrackedToast`,
+   *  but with a warning palette and an action verb the user can act on. */
+  function showRequiredFieldsToast(count: number): void {
+    try {
+      const host = document.createElement("div");
+      host.style.cssText =
+        "all: initial; position: fixed; right: 16px; bottom: 16px; z-index: 2147483646;";
+      const root = host.attachShadow({ mode: "closed" });
+      root.innerHTML = `
+        <style>
+          @keyframes uv-in { from { opacity: 0; transform: translateY(8px) scale(.98) } to { opacity: 1; transform: none } }
+          @keyframes uv-out { to { opacity: 0; transform: translateY(8px) scale(.98) } }
+          .t {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            min-width: 260px; max-width: 380px;
+            padding: 10px 12px;
+            border-radius: 10px;
+            background: linear-gradient(180deg, hsl(20 60% 10%) 0%, hsl(20 50% 12%) 100%);
+            border: 1px solid hsl(24 80% 30%);
+            color: hsl(30 50% 96%);
+            font-size: 13px; line-height: 1.4;
+            box-shadow: 0 10px 30px -8px rgba(0,0,0,.6),
+                        0 0 0 1px hsl(24 95% 53% / .25),
+                        0 12px 28px -10px hsl(24 95% 53% / .45);
+            display: flex; align-items: flex-start; gap: 10px;
+            animation: uv-in 220ms cubic-bezier(.16,1,.3,1);
+          }
+          .t.leave { animation: uv-out 180ms ease forwards; }
+          .icon {
+            width: 18px; height: 18px; flex-shrink: 0;
+            display: inline-flex; align-items: center; justify-content: center;
+            border-radius: 6px; margin-top: 1px;
+            background: hsl(24 95% 53% / .22);
+            color: hsl(30 95% 70%);
+          }
+          .body { flex: 1; min-width: 0; }
+          .title { font-weight: 600; }
+          .desc { margin-top: 2px; color: hsl(30 30% 80%); font-size: 12px; }
+          .close {
+            all: unset; cursor: pointer; color: hsl(30 30% 80%);
+            width: 20px; height: 20px; border-radius: 6px; flex-shrink: 0;
+            display: inline-flex; align-items: center; justify-content: center;
+          }
+          .close:hover { background: hsl(24 80% 25%); color: hsl(30 50% 96%); }
+        </style>
+        <div class="t" role="status" aria-live="polite">
+          <span class="icon">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 9v4"/><path d="M12 17h.01"/>
+              <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
+            </svg>
+          </span>
+          <div class="body">
+            <div class="title"></div>
+            <div class="desc">Highlighted fields need your manual input before submitting.</div>
+          </div>
+          <button class="close" type="button" aria-label="Dismiss">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+          </button>
+        </div>
+      `;
+      const titleEl = root.querySelector(".title");
+      if (titleEl) {
+        titleEl.textContent =
+          count === 1
+            ? "1 field requires your manual input"
+            : `${count} fields require your manual input`;
+      }
+      const target = document.documentElement || document.body;
+      if (!target) return;
+      target.appendChild(host);
+
+      let dismissed = false;
+      const dismiss = (): void => {
+        if (dismissed) return;
+        dismissed = true;
+        const t = root.querySelector(".t");
+        t?.classList.add("leave");
+        setTimeout(() => host.remove(), 220);
+      };
+      root.querySelector(".close")?.addEventListener("click", dismiss);
+      // Longer auto-timeout than the success toast — the user actually
+      // needs to read this one and look up at the form.
+      setTimeout(dismiss, 6000);
+    } catch (err) {
+      console.warn("[Universal Vault] required-field toast failed:", err);
+    }
+  }
+
   /** Workday and similar SPA forms swap pages via history.pushState without
    *  a full reload. Hook navigation events so we re-attempt auto-fill when
    *  the URL changes — the MutationObserver catches new fields too, but a
@@ -2742,6 +3208,7 @@ import {
     watchPrivacy();
     watchDealbreakerPrefs();
     watchNavigation();
+    installRequiredHighlightSelfClear();
     watchCustomQA((pairs) => {
       customQAPairs = pairs;
       resetProcessing();
@@ -3744,6 +4211,11 @@ import {
           if (persist) {
             setAutoFillFlag(true);
             const enqueued = autoFillAllMatched();
+            // Run the empty-required-field validator AFTER the typing
+            // simulator has had time to settle. We only schedule it on
+            // the top frame to avoid stacking N toasts on Workday-style
+            // pages whose form lives in an iframe AND the parent doc.
+            if (window.top === window) scheduleRequiredFieldValidation();
             sendResponse({ ok: true, filled: enqueued, enqueued, persisted: true });
           } else {
             // Fill once for this frame without persisting consent.
@@ -3755,6 +4227,7 @@ import {
             } finally {
               autoFillEnabled = wasEnabled;
             }
+            if (window.top === window) scheduleRequiredFieldValidation();
             sendResponse({ ok: true, filled: enqueued, enqueued, persisted: false });
           }
         } catch (err) {
