@@ -2044,17 +2044,55 @@ import {
 
   if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
     chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-      if (!message || (message as { type?: string }).type !== "ANALYZE_PAGE") {
+      const type = (message as { type?: string } | null)?.type;
+      if (type === "ANALYZE_PAGE") {
+        try {
+          const scraped = scrapePage();
+          sendResponse({ ok: true, scraped });
+        } catch (err) {
+          sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
         return false;
       }
-      try {
-        const scraped = scrapePage();
-        sendResponse({ ok: true, scraped });
-      } catch (err) {
-        sendResponse({
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-        });
+      // Keyboard-shortcut trigger from the background service worker.
+      // The background broadcasts twice: once to frameId 0 with
+      // persistConsent=true (the user's intended origin), and once to all
+      // frames with persistConsent=false (so iframe-hosted forms still get
+      // filled but a 3rd-party iframe can't silently opt its own origin in
+      // for the rest of the session). Top-frame is also accepted as a
+      // belt-and-braces guard if the message ever loses its flag.
+      if (type === "TRIGGER_AUTOFILL") {
+        try {
+          scanPage();
+          const persist =
+            (message as { persistConsent?: boolean }).persistConsent === true &&
+            window.top === window;
+          if (persist) {
+            setAutoFillFlag(true);
+            const filled = autoFillAllMatched();
+            sendResponse({ ok: true, filled, persisted: true });
+          } else {
+            // Fill once for this frame without persisting consent.
+            const wasEnabled = autoFillEnabled;
+            autoFillEnabled = true;
+            let filled = 0;
+            try {
+              filled = autoFillAllMatched();
+            } finally {
+              autoFillEnabled = wasEnabled;
+            }
+            sendResponse({ ok: true, filled, persisted: false });
+          }
+        } catch (err) {
+          sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+        return false;
       }
       return false;
     });
