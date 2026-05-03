@@ -1477,16 +1477,25 @@ function MatchScore({ vault }: { vault: VaultData }) {
 
       {match && (match.matched.length + match.missingKeywords.length + match.redFlags.length > 0) && (
         <div className="border-t border-gray-100 px-3 py-2 space-y-2">
+          {/* When the content script found a real Requirements / Description
+              section we tell the user — it's the difference between
+              "we matched against the actual requirements list" and
+              "we matched against whatever text was on the page". */}
+          {scraped?.requirementsText && (
+            <p className="text-[10px] text-gray-400 leading-tight">
+              Compared against the listing's Requirements / Description section.
+            </p>
+          )}
           {match.redFlags.length > 0 && (
             <SignalGroup
-              variant="red"
+              variant="redFlag"
               title="Red flags"
               items={match.redFlags.map((s) => `${s.label}${s.detail ? ` — ${s.detail}` : ""}`)}
             />
           )}
           {match.missingKeywords.length > 0 && (
             <SignalGroup
-              variant="amber"
+              variant="red"
               title="Missing"
               items={match.missingKeywords
                 .slice(0, expanded ? undefined : 6)
@@ -1533,7 +1542,11 @@ function SignalGroup({
   moreCount = 0,
   onShowMore,
 }: {
-  variant: "red" | "amber" | "green";
+  // `red` is for missing keywords (listing wants it, vault doesn't have
+  // it). `redFlag` is the stronger variant used for hard mismatches like
+  // "salary below your target" or "doesn't sponsor visas" — semantically
+  // a deal-breaker, not just a gap. `green` is for matched signals.
+  variant: "red" | "redFlag" | "green";
   title: string;
   items: string[];
   moreCount?: number;
@@ -1542,7 +1555,7 @@ function SignalGroup({
   if (items.length === 0) return null;
   const styles = {
     red: { dot: "bg-rose-500", chip: "bg-rose-50 text-rose-700 border-rose-200" },
-    amber: { dot: "bg-amber-500", chip: "bg-amber-50 text-amber-700 border-amber-200" },
+    redFlag: { dot: "bg-red-600", chip: "bg-red-100 text-red-800 border-red-300 font-semibold" },
     green: { dot: "bg-emerald-500", chip: "bg-emerald-50 text-emerald-700 border-emerald-200" },
   }[variant];
   return (
