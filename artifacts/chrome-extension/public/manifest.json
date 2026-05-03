@@ -4,7 +4,7 @@
   "description": "A Chrome Extension built with Vite + React + TypeScript + Tailwind CSS",
   "version": "1.0.0",
   "permissions": ["storage", "activeTab", "scripting", "alarms"],
-  "host_permissions": ["https://api.openai.com/*"],
+  "host_permissions": ["https://api.openai.com/*", "https://*.supabase.co/*"],
   "background": {
     "service_worker": "background.js"
   },

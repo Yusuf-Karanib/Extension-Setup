@@ -1285,4 +1285,213 @@ import {
       return false;
     });
   }
+
+  // -------------------------------------------------------------------------
+  // Application submission tracker — when the user submits an application
+  // form on a target domain, record an "Applied" row in the Kanban board.
+  // -------------------------------------------------------------------------
+
+  type ApplicationDomain = "Job" | "Rental" | "Startup" | "Freelance";
+
+  function categoryToDomain(c: PageCategory): ApplicationDomain | null {
+    if (c === "jobs") return "Job";
+    if (c === "rentals") return "Rental";
+    if (c === "startups") return "Startup";
+    return null;
+  }
+
+  function getMetaContent(name: string): string | null {
+    const sels = [
+      `meta[property="${name}"]`,
+      `meta[name="${name}"]`,
+    ];
+    for (const sel of sels) {
+      const el = document.querySelector(sel) as HTMLMetaElement | null;
+      const v = el?.content?.trim();
+      if (v) return v;
+    }
+    return null;
+  }
+
+  function extractCompanyOrPropertyName(domain: ApplicationDomain): string {
+    const ogSiteName = getMetaContent("og:site_name");
+    const ogTitle = getMetaContent("og:title");
+    const rawTitle = (document.title || "").trim();
+
+    // For rentals, the listing title (often an address) is the most useful
+    // "name". For jobs/startups, prefer og:site_name (the company brand).
+    if (domain === "Rental") {
+      const candidate = ogTitle || rawTitle || ogSiteName || location.hostname;
+      return candidate.split(/\s[-–|·]\s/)[0].trim().slice(0, 200);
+    }
+
+    // Job-style titles often look like "Software Engineer at Acme - LinkedIn"
+    // or "Acme - Software Engineer | Greenhouse".
+    const atMatch = /\s+at\s+([^|·\-–—]+)/i.exec(rawTitle);
+    if (domain === "Job" && atMatch) {
+      return atMatch[1].trim().slice(0, 200);
+    }
+
+    if (ogSiteName) return ogSiteName.slice(0, 200);
+
+    // Fall back to the first non-trivial segment of the title.
+    const segments = rawTitle.split(/\s[-–|·]\s/).map((s) => s.trim()).filter(Boolean);
+    if (segments.length > 0) return segments[0].slice(0, 200);
+
+    return location.hostname;
+  }
+
+  // Strong patterns are unambiguous and fire on their own.
+  const STRONG_SUBMIT_PATTERNS =
+    /\b(submit\s+application|apply\s+now|send\s+application|review\s+and\s+submit|complete\s+application|finish\s+application|submit\s+my\s+application)\b/i;
+  // Weak patterns are common single words that need an additional signal
+  // (button[type=submit] or being inside a <form>) before we trust them.
+  const WEAK_SUBMIT_PATTERNS = /^(submit|apply|send)$/i;
+
+  function buttonText(el: Element): string {
+    const text = (el.textContent || "").trim();
+    const ariaLabel = el.getAttribute("aria-label") || "";
+    const value = (el as HTMLInputElement).value || "";
+    return `${text} ${ariaLabel} ${value}`.trim();
+  }
+
+  function isFormSubmitControl(el: Element): boolean {
+    if (!(el instanceof HTMLElement)) return false;
+    if (el instanceof HTMLInputElement && el.type === "submit") return true;
+    if (el instanceof HTMLButtonElement) {
+      // type defaults to "submit" inside a form
+      if (el.type === "submit") return true;
+    }
+    return false;
+  }
+
+  function looksLikeSubmitButton(el: Element): boolean {
+    const haystack = buttonText(el);
+    if (!haystack) return false;
+    if (STRONG_SUBMIT_PATTERNS.test(haystack)) return true;
+    // Weak phrases (just "Submit", "Apply", "Send") only count when the
+    // button is a real form-submit control or sits inside a <form>.
+    if (WEAK_SUBMIT_PATTERNS.test(haystack.trim())) {
+      if (isFormSubmitControl(el)) return true;
+      if (el.closest("form")) return true;
+    }
+    return false;
+  }
+
+  function dedupeKey(): string {
+    return `uv:applied:${location.origin}${location.pathname}`;
+  }
+
+  function alreadyRecordedThisPage(): boolean {
+    try {
+      return sessionStorage.getItem(dedupeKey()) !== null;
+    } catch {
+      return false;
+    }
+  }
+
+  function markRecordedThisPage(): void {
+    try {
+      sessionStorage.setItem(dedupeKey(), String(Date.now()));
+    } catch {
+      // ignore
+    }
+  }
+
+  let submissionInFlight = false;
+
+  function handleSubmissionDetected(): void {
+    if (submissionInFlight) return;
+    if (alreadyRecordedThisPage()) return;
+    if (!chrome?.runtime?.sendMessage) return;
+
+    const scraped = (() => {
+      try {
+        return scrapePage();
+      } catch {
+        return null;
+      }
+    })();
+    if (!scraped) return;
+    const domain = categoryToDomain(scraped.category);
+    if (!domain) return; // not a target domain
+
+    const companyName = extractCompanyOrPropertyName(domain);
+    if (!companyName) return;
+
+    submissionInFlight = true;
+    // Optimistically mark so rapid double-submits (e.g. retries) don't fan out.
+    markRecordedThisPage();
+
+    try {
+      chrome.runtime.sendMessage(
+        {
+          type: "RECORD_APPLICATION",
+          companyName,
+          domain,
+          url: location.href,
+          pageTitle: document.title,
+        },
+        (response: { ok?: boolean; error?: string; skipped?: string } | undefined) => {
+          submissionInFlight = false;
+          const lastError = chrome.runtime.lastError;
+          if (lastError || !response?.ok) {
+            // Roll back the dedup marker so the user can try again on retry.
+            try {
+              sessionStorage.removeItem(dedupeKey());
+            } catch {
+              // ignore
+            }
+            // Don't be noisy if Supabase isn't configured yet.
+            if (response?.skipped !== "no-supabase-config") {
+              console.warn(
+                "[Universal Vault] Could not record application:",
+                lastError?.message || response?.error,
+              );
+            }
+          }
+        },
+      );
+    } catch (err) {
+      submissionInFlight = false;
+      console.warn("[Universal Vault] sendMessage failed:", err);
+    }
+  }
+
+  function attachSubmissionListeners(): void {
+    // 1. Native form submit (covers Enter key inside an <input> in a form
+    // and clicks on buttons whose default type is "submit").
+    document.addEventListener(
+      "submit",
+      (e) => {
+        if (!e.isTrusted) return;
+        // Defer slightly so the host site's submit handler runs first.
+        setTimeout(handleSubmissionDetected, 250);
+      },
+      true,
+    );
+
+    // 2. Click on strong-pattern apply/submit buttons (covers SPAs like
+    // Greenhouse/Lever that don't use a real <form>). Restricted to actual
+    // buttons or input[type=submit]; weak phrases additionally require a
+    // form-submit role to count (see looksLikeSubmitButton).
+    document.addEventListener(
+      "click",
+      (e) => {
+        if (!e.isTrusted) return;
+        const target = e.target as Element | null;
+        if (!target) return;
+        const btn = target.closest(
+          "button, input[type='submit'], input[type='button']",
+        );
+        if (!btn) return;
+        if (!looksLikeSubmitButton(btn)) return;
+        // Defer so client-side validation can fail before we record.
+        setTimeout(handleSubmissionDetected, 400);
+      },
+      true,
+    );
+  }
+
+  attachSubmissionListeners();
 })();
