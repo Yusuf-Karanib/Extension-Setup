@@ -83,6 +83,14 @@ function openDashboard(): void {
   window.open("/dashboard.html", "_blank", "noopener,noreferrer");
 }
 
+function openAddField(): void {
+  if (typeof chrome !== "undefined" && chrome.tabs?.create && chrome.runtime?.getURL) {
+    chrome.tabs.create({ url: chrome.runtime.getURL("add-field.html") });
+    return;
+  }
+  window.open("/add-field.html", "_blank", "noopener,noreferrer");
+}
+
 export default function Popup() {
   const [activeTab, setActiveTab] = useState<PopupTab>("jobs");
   const [data, setData] = useState<VaultData>(DEFAULT_DATA);
@@ -161,6 +169,16 @@ export default function Popup() {
             <path strokeLinecap="round" strokeLinejoin="round" d="M4 6h16M4 12h10M4 18h16" />
           </svg>
           Tracker
+        </button>
+        <button
+          onClick={openAddField}
+          title="Add custom field"
+          aria-label="Add custom field"
+          className="ml-1 inline-flex items-center justify-center w-7 h-7 text-white bg-white/15 hover:bg-white/25 transition-colors rounded-md"
+        >
+          <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth={2.5}>
+            <path strokeLinecap="round" strokeLinejoin="round" d="M12 4v16m8-8H4" />
+          </svg>
         </button>
       </header>
 

@@ -247,6 +247,130 @@ async function generateAnswerOnce(
   }
 }
 
+// --- One-shot AI_EXTRACT message handler -----------------------------------
+// Used by the standalone "Add Custom Field" page: given a saved field name
+// and a body of source text (resume / job posting / pasted document),
+// extract a concise answer for that field. Reuses the user's configured
+// provider + API key but does NOT include the vault profile (the source
+// text the user pasted is the only context that should be considered).
+
+interface AiExtractRequest {
+  type: "AI_EXTRACT";
+  fieldName: string;
+  sourceText: string;
+}
+
+const EXTRACT_SOURCE_LIMIT = 16_000;
+
+function buildExtractMessages(
+  fieldName: string,
+  sourceText: string,
+): { role: "system" | "user"; content: string }[] {
+  const system =
+    "You extract a concise, factual answer for a single named field from a document the user provided. " +
+    "Use only the supplied source text — do not invent facts. " +
+    "If the source text does not contain the answer, reply with the single word: UNKNOWN. " +
+    "Output only the answer text — no preamble, headings, quotes, or markdown.";
+  const user = [
+    `Field name: ${fieldName}`,
+    "",
+    "Source text:",
+    sourceText.slice(0, EXTRACT_SOURCE_LIMIT),
+  ].join("\n");
+  return [
+    { role: "system", content: system },
+    { role: "user", content: user },
+  ];
+}
+
+// The model is instructed to return the bare token "UNKNOWN" when the
+// source text doesn't contain the answer, but it sometimes ignores the
+// "no preamble" instruction and emits variants like `"UNKNOWN."`, quoted
+// `"UNKNOWN"`, markdown `**UNKNOWN**`, or `Unknown — not found in text`.
+// We treat the response as missing whenever the first non-trivial token
+// is `unknown` (case-insensitive) after stripping wrapping punctuation
+// and markdown so all of those variants are caught.
+function isUnknownExtraction(text: string | undefined): boolean {
+  if (!text) return true;
+  const stripped = text
+    .trim()
+    .replace(/^[*_`'"\s]+/, "")
+    .replace(/[*_`'"\s.!?,;:\-—–]+$/, "")
+    .trim();
+  if (!stripped) return true;
+  const firstToken = stripped.split(/[\s.,;:!?\-—–]+/)[0] ?? "";
+  return firstToken.toLowerCase() === "unknown";
+}
+
+async function aiExtractOnce(
+  fieldName: string,
+  sourceText: string,
+): Promise<GenerateAnswerResponse> {
+  beginGeneration();
+  try {
+    const stored = await chrome.storage.local.get([
+      OPENAI_KEY_STORAGE,
+      ANTHROPIC_KEY_STORAGE,
+      PROVIDER_STORAGE,
+    ]);
+    const rawProvider = stored[PROVIDER_STORAGE] as string | undefined;
+    const provider: AiProvider =
+      rawProvider === "anthropic" ? "anthropic" : "openai";
+    const apiKey = (
+      provider === "anthropic"
+        ? stored[ANTHROPIC_KEY_STORAGE]
+        : stored[OPENAI_KEY_STORAGE]
+    ) as string | undefined;
+    if (!apiKey) return { ok: false, error: missingKeyError(provider) };
+    const messages = buildExtractMessages(fieldName, sourceText);
+    const result =
+      provider === "anthropic"
+        ? await callAnthropicOnce(apiKey, messages)
+        : await callOpenAiOnce(apiKey, messages);
+    if (result.ok && isUnknownExtraction(result.text)) {
+      return {
+        ok: false,
+        error:
+          "The model could not find an answer for this field in the source text.",
+      };
+    }
+    return result;
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    endGeneration();
+  }
+}
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (!message || (message as { type?: string }).type !== "AI_EXTRACT") {
+    return false;
+  }
+  const req = message as AiExtractRequest;
+  const fieldName = (req.fieldName ?? "").toString().trim().slice(0, 200);
+  const sourceText = (req.sourceText ?? "").toString();
+  if (!fieldName) {
+    sendResponse({ ok: false, error: "Field name is required." });
+    return false;
+  }
+  if (!sourceText.trim()) {
+    sendResponse({ ok: false, error: "Source text is required." });
+    return false;
+  }
+  aiExtractOnce(fieldName, sourceText)
+    .then(sendResponse)
+    .catch((err) => {
+      sendResponse({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+  return true;
+});
+
 // --- One-shot GENERATE_ANSWER message handler ------------------------------
 // MV3 requires returning `true` synchronously from onMessage to keep the
 // sendResponse channel open for async work. The keepalive alarm above
