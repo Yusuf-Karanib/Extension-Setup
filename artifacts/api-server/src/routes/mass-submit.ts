@@ -37,10 +37,17 @@ router.post("/mass-submit", (req: Request, res: Response): void => {
     res.status(400).json({ error: "vaultId is required." });
     return;
   }
-  if (!body.vault || typeof body.vault !== "object") {
-    res
-      .status(400)
-      .json({ error: "vault payload is required (active persona data)." });
+  // `vault` is optional. The Chrome extension always sends one (the active
+  // persona). Server-to-server callers (e.g. the submission_queue Edge
+  // Function) may not have one — in that case the worker still navigates
+  // and tags inputs, but `filledFields` will be 0. A non-object `vault` is
+  // still rejected to catch malformed clients early.
+  const vault: Record<string, unknown> =
+    body.vault && typeof body.vault === "object" && !Array.isArray(body.vault)
+      ? (body.vault as Record<string, unknown>)
+      : {};
+  if (body.vault !== undefined && body.vault !== null && body.vault !== vault) {
+    res.status(400).json({ error: "vault must be an object when provided." });
     return;
   }
   if (!Array.isArray(body.urls)) {
@@ -63,7 +70,7 @@ router.post("/mass-submit", (req: Request, res: Response): void => {
       ? body.openaiKey
       : undefined;
 
-  void runJob(job, body.vault, openaiKey).catch((err) => {
+  void runJob(job, vault, openaiKey).catch((err) => {
     req.log.error(
       { err: err instanceof Error ? err.message : String(err), jobId: job.id },
       "mass_submit_job_crashed",
