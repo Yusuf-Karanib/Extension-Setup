@@ -661,11 +661,12 @@ import {
       e.preventDefault();
       e.stopPropagation();
       if (activeInput && activeValue !== null) {
-        setNativeValue(activeInput, activeValue);
-        markFilled(activeInput);
-        // First explicit click on this site = consent to auto-fill the rest
-        // of this session's pages (the next steps of multi-page forms).
+        // Type the active field first, then enqueue the rest of the
+        // matched fields. The queue serializes them so they fill one
+        // at a time — bulk parallel typing would defeat the
+        // anti-bot purpose of the simulator.
         setAutoFillFlag(true);
+        enqueueAutoFill(activeInput, activeValue);
         autoFillAllMatched();
         flashSuccess();
       }
@@ -726,7 +727,13 @@ import {
     }, 1000);
   }
 
-  function setNativeValue(
+  /** Set `value` via the prototype setter without dispatching events.
+   *  Required for React/Vue/Workday controlled inputs — assigning to
+   *  `input.value` directly is silently ignored when there's a synthetic
+   *  setter on the instance. The typing simulator dispatches its own
+   *  keyboard + input events between calls; pure event-free assignment
+   *  is exposed so we can advance the buffer one character at a time. */
+  function setRawValue(
     input: HTMLInputElement | HTMLTextAreaElement,
     value: string,
   ): void {
@@ -740,8 +747,254 @@ import {
     } else {
       input.value = value;
     }
+  }
+
+  /** Instant value set + input/change dispatch. Used only for AI
+   *  streaming (which is already chunked and visible to the user) and
+   *  for clearing the field before AI generation starts. All ordinary
+   *  autofill paths now go through `typeIntoField` so anti-bot systems
+   *  see human-cadence keystrokes. */
+  function setNativeValue(
+    input: HTMLInputElement | HTMLTextAreaElement,
+    value: string,
+  ): void {
+    setRawValue(input, value);
     input.dispatchEvent(new Event("input", { bubbles: true }));
     input.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  // -------------------------------------------------------------------------
+  // Human-typing simulator
+  // -------------------------------------------------------------------------
+  //
+  // Modern application portals (Workday, Greenhouse, banking onboarding)
+  // run timing-based bot detection that flags an input which jumps from
+  // "" to a 30-character string in a single tick. We replace the
+  // instant-set autofill path with per-character emission at human
+  // cadence — 50–150 ms randomized between keystrokes — and dispatch
+  // the full keyboard-event sequence (keydown → keypress → beforeinput
+  // → input → keyup) plus a single final `change` event on completion.
+  //
+  // All autofill call sites enqueue through `enqueueAutoFill`, which
+  // serializes typing across fields so two fields never interleave
+  // keystrokes mid-flight (a real user types one field at a time).
+
+  const typingControllers = new WeakMap<
+    HTMLInputElement | HTMLTextAreaElement,
+    AbortController
+  >();
+
+  /** Master kill-switch for ALL in-flight typing. We rebuild this when
+   *  the extension is re-enabled so subsequent typing tasks aren't born
+   *  pre-aborted. Calling `abortAllTyping()` immediately stops every
+   *  active simulator and cancels every queued task — used when the
+   *  user blacklists the host mid-flight. */
+  let typingMasterController = new AbortController();
+
+  function abortAllTyping(): void {
+    try {
+      typingMasterController.abort();
+    } catch {
+      // ignore
+    }
+    typingMasterController = new AbortController();
+    // Drop the queue so pending tasks scheduled before the abort
+    // don't run on the new controller.
+    autoFillQueue = Promise.resolve();
+  }
+
+  /** Sequential typing queue. Every autofill — button click, multi-page
+   *  silent fill, ghost-accept, custom-QA, bulk fill — appends here so
+   *  fields type one after another rather than in parallel. */
+  let autoFillQueue: Promise<void> = Promise.resolve();
+
+  // Anti-bot evasion is most valuable on the first ~40 characters of a
+  // value (the part timing models actually score). Past that, capping
+  // per-char delay keeps multi-paragraph cover letters or long URLs
+  // from blocking the queue for minutes — a single field in custom QA
+  // could otherwise hold up every other field on a 30-input page.
+  const TYPING_HUMAN_CADENCE_CHARS = 40;
+  const TYPING_FAST_DELAY_MS = 5;
+
+  function randomTypingDelay(charIndex: number): number {
+    if (charIndex >= TYPING_HUMAN_CADENCE_CHARS) return TYPING_FAST_DELAY_MS;
+    // Inclusive 50, exclusive 150 — spec was "between 50 and 150 ms".
+    return 50 + Math.random() * 100;
+  }
+
+  function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+    return new Promise((resolve, reject) => {
+      if (signal.aborted) {
+        reject(new DOMException("aborted", "AbortError"));
+        return;
+      }
+      const timer = setTimeout(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(new DOMException("aborted", "AbortError"));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  /** Type `value` into `input` one character at a time with randomized
+   *  human-cadence delays. Returns true when typing completed in full,
+   *  false when it was aborted (user typed manually, blurred the field,
+   *  the element was disconnected, or another typing op replaced this
+   *  one). The `startFromCurrent` option preserves whatever the user
+   *  has already typed and only types the remaining suffix — used by
+   *  ghost-text Tab-accept. */
+  async function typeIntoField(
+    input: HTMLInputElement | HTMLTextAreaElement,
+    value: string,
+    opts: { startFromCurrent?: boolean } = {},
+  ): Promise<boolean> {
+    if (!value) return false;
+    if (!input.isConnected) return false;
+
+    // Cancel any in-flight typing on this element so a re-trigger
+    // doesn't double-emit keystrokes.
+    typingControllers.get(input)?.abort();
+
+    let prefix = "";
+    let toType = value;
+    const current = input.value || "";
+    if (opts.startFromCurrent && value.startsWith(current)) {
+      prefix = current;
+      toType = value.slice(current.length);
+    } else {
+      // Replace mode: clear the buffer silently before typing. Apps
+      // that diff state on `input` events will see the clear-then-type
+      // sequence as a normal user edit.
+      setRawValue(input, "");
+    }
+    if (toType.length === 0) {
+      // Nothing to type — but we still want listeners to see a `change`
+      // so downstream validators (e.g. enable a submit button) settle.
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+      return true;
+    }
+
+    const controller = new AbortController();
+    typingControllers.set(input, controller);
+
+    // Combine three abort sources into one signal: per-field controller
+    // (user keydown/blur), master controller (privacy flip / extension
+    // disable), and disconnection of the element. Any one trips the
+    // sleep loop in the next iteration.
+    const master = typingMasterController;
+    const onMasterAbort = () => controller.abort();
+    if (master.signal.aborted) controller.abort();
+    else master.signal.addEventListener("abort", onMasterAbort, { once: true });
+    const signal = controller.signal;
+
+    // Abort the simulator the moment the user takes over. We listen
+    // ONLY for trusted events so our own synthetic keydowns don't
+    // self-abort. Blur also aborts — most users tab away from a field
+    // they've decided to fill themselves.
+    const onUserKey = (e: KeyboardEvent) => {
+      if (e.isTrusted) controller.abort();
+    };
+    const onBlur = () => controller.abort();
+    input.addEventListener("keydown", onUserKey, true);
+    input.addEventListener("blur", onBlur, true);
+
+    let buffer = prefix;
+    setRawValue(input, buffer);
+
+    try {
+      for (let i = 0; i < toType.length; i++) {
+        await abortableSleep(randomTypingDelay(i), signal);
+        if (!input.isConnected) return false;
+        // Privacy may have flipped between iterations even without the
+        // master signal firing (defensive double-check).
+        if (extensionDisabled) return false;
+
+        const char = toType[i];
+        const keyInit: KeyboardEventInit = {
+          key: char,
+          bubbles: true,
+          cancelable: true,
+        };
+        input.dispatchEvent(new KeyboardEvent("keydown", keyInit));
+        input.dispatchEvent(new KeyboardEvent("keypress", keyInit));
+        try {
+          input.dispatchEvent(
+            new InputEvent("beforeinput", {
+              data: char,
+              inputType: "insertText",
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+        } catch {
+          // Older engines without InputEvent — fall through.
+        }
+        buffer = buffer + char;
+        setRawValue(input, buffer);
+        try {
+          input.selectionStart = input.selectionEnd = buffer.length;
+        } catch {
+          // Some input types (e.g. email/number) reject programmatic
+          // selection — non-fatal, keep going.
+        }
+        try {
+          input.dispatchEvent(
+            new InputEvent("input", {
+              data: char,
+              inputType: "insertText",
+              bubbles: true,
+            }),
+          );
+        } catch {
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+        input.dispatchEvent(new KeyboardEvent("keyup", keyInit));
+      }
+      // Single change event at the end — matches the real-user pattern
+      // (change fires on blur after typing, not on every keystroke).
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+      return true;
+    } catch {
+      // AbortError — user took over or the element was reset.
+      return false;
+    } finally {
+      input.removeEventListener("keydown", onUserKey, true);
+      input.removeEventListener("blur", onBlur, true);
+      master.signal.removeEventListener("abort", onMasterAbort);
+      if (typingControllers.get(input) === controller) {
+        typingControllers.delete(input);
+      }
+    }
+  }
+
+  /** Append a typing task to the global autofill queue. The task
+   *  re-checks every privacy/state precondition AT RUN TIME — not at
+   *  enqueue time — because the queue may run seconds later and the
+   *  user could have toggled extension state, or another step in the
+   *  queue might have already filled this field. */
+  function enqueueAutoFill(
+    input: HTMLInputElement | HTMLTextAreaElement,
+    value: string,
+    opts: { startFromCurrent?: boolean } = {},
+  ): void {
+    autoFillQueue = autoFillQueue
+      .then(async () => {
+        if (!input.isConnected) return;
+        if (extensionDisabled) return;
+        const sens = getSensitiveCategory(input);
+        if (sens && excludedSensitive.has(sens)) return;
+        // Don't trample a value the user (or an earlier queue task)
+        // already put in. startFromCurrent is the exception — it WANTS
+        // to extend whatever's currently there.
+        if (!opts.startFromCurrent && input.value) return;
+        const ok = await typeIntoField(input, value, opts);
+        if (ok) markFilled(input);
+      })
+      .catch(() => undefined);
   }
 
   function getInputSignals(
@@ -984,10 +1237,11 @@ import {
 
       // Multi-page auto-fill: once the user has opted in for this origin
       // this session, silently populate empty matched fields so they don't
-      // have to re-click the button on every step.
+      // have to re-click the button on every step. Routed through the
+      // shared queue so newly-discovered fields type one at a time,
+      // even when several mount at once.
       if (autoFillEnabled && !el.value) {
-        setNativeValue(el, value);
-        markFilled(el);
+        enqueueAutoFill(el, value);
       }
 
       el.addEventListener("focus", () => showButton(el, match, value));
@@ -2038,9 +2292,13 @@ import {
     if (!ghostInput || !ghostValue) return false;
     if (!isPrefixMatch(ghostInput.value, ghostValue)) return false;
     if (ghostInput.value === ghostValue) return false;
-    setNativeValue(ghostInput, ghostValue);
-    markFilled(ghostInput);
+    // Type only the missing suffix so whatever the user already typed
+    // stays exactly as they typed it. Hide the overlay first so it
+    // doesn't re-render while characters are streaming in.
+    const target = ghostInput;
+    const value = ghostValue;
     hideGhost();
+    enqueueAutoFill(target, value, { startFromCurrent: true });
     return true;
   }
 
@@ -2129,8 +2387,7 @@ import {
         if (!match) return;
         const value = getValueForMatch(match);
         if (!value) return;
-        setNativeValue(el, value);
-        markFilled(el);
+        enqueueAutoFill(el, value);
         filled += 1;
       });
     }
@@ -2215,8 +2472,7 @@ import {
     // Only auto-fill when the field is empty so we never trample over
     // something the user already typed.
     if (!el.value) {
-      setNativeValue(el, result.pair.answer);
-      markFilled(el);
+      enqueueAutoFill(el, result.pair.answer);
     }
     el.setAttribute(PROCESSED_ATTR, "matched");
     el.setAttribute("data-uv-source", "custom-qa");
@@ -2336,6 +2592,10 @@ import {
           if (aiContainerEl) aiContainerEl.removeAttribute("data-visible");
           hideGhost();
           autoFillEnabled = false;
+          // Stop any in-flight typing simulator immediately so we
+          // don't keep injecting characters into a field after the
+          // user has revoked consent.
+          abortAllTyping();
         } catch {
           // ignore — hiding is best-effort
         }
@@ -2546,21 +2806,26 @@ import {
           const persist =
             (message as { persistConsent?: boolean }).persistConsent === true &&
             window.top === window;
+          // The simulator types asynchronously, so the integer we get
+          // back is the count ENQUEUED, not the count actually filled
+          // when this response goes out. We surface both names so the
+          // popup/UI can pick whichever it cares about — `filled` stays
+          // for backward compatibility, `enqueued` reflects the truth.
           if (persist) {
             setAutoFillFlag(true);
-            const filled = autoFillAllMatched();
-            sendResponse({ ok: true, filled, persisted: true });
+            const enqueued = autoFillAllMatched();
+            sendResponse({ ok: true, filled: enqueued, enqueued, persisted: true });
           } else {
             // Fill once for this frame without persisting consent.
             const wasEnabled = autoFillEnabled;
             autoFillEnabled = true;
-            let filled = 0;
+            let enqueued = 0;
             try {
-              filled = autoFillAllMatched();
+              enqueued = autoFillAllMatched();
             } finally {
               autoFillEnabled = wasEnabled;
             }
-            sendResponse({ ok: true, filled, persisted: false });
+            sendResponse({ ok: true, filled: enqueued, enqueued, persisted: false });
           }
         } catch (err) {
           sendResponse({
