@@ -386,6 +386,133 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   return true;
 });
 
+// --- Failed-mapping telemetry (-> Supabase `failed_mappings`) --------------
+// Content scripts call us when a form had < 50% of its inputs successfully
+// mapped, so we can grow the mapping dictionary for unsupported portals.
+//
+// Expected schema (anonymous insert, no select policy):
+//
+//   create table failed_mappings (
+//     id              uuid primary key default gen_random_uuid(),
+//     url             text not null check (length(url) <= 2048),
+//     hostname        text check (hostname is null or length(hostname) <= 255),
+//     pathname        text check (pathname is null or length(pathname) <= 1024),
+//     form_index      int  check (form_index is null or form_index >= -1),
+//     total_inputs    int  not null check (total_inputs > 0 and total_inputs <= 1000),
+//     matched_inputs  int  not null check (matched_inputs >= 0 and matched_inputs <= total_inputs),
+//     match_rate      real not null check (match_rate >= 0 and match_rate < 0.5),
+//     html_structure  text not null check (length(html_structure) <= 32768),
+//     user_agent      text check (user_agent is null or length(user_agent) <= 500),
+//     reported_at     timestamptz not null default now()
+//   );
+//   create index failed_mappings_hostname_idx on failed_mappings (hostname);
+//   create index failed_mappings_reported_at_idx on failed_mappings (reported_at desc);
+//   alter table failed_mappings enable row level security;
+//   create policy "anon insert" on failed_mappings
+//     for insert with check (true);
+//
+// Recommended ingestion guards (configure in Supabase, not in this code):
+//   - Project-level rate limit on the anon role for this table.
+//   - A nightly job to dedupe rows by (hostname, pathname, form_index, date_trunc('day', reported_at)).
+
+interface RecordFailedMappingRequest {
+  type: "RECORD_FAILED_MAPPING";
+  url: string;
+  hostname?: string;
+  pathname?: string;
+  formIndex?: number | null;
+  totalInputs: number;
+  matchedInputs: number;
+  htmlStructure: string;
+  userAgent?: string;
+}
+
+interface RecordFailedMappingResponse {
+  ok: boolean;
+  error?: string;
+  skipped?: "no-supabase-config" | "invalid-payload";
+}
+
+const FAILED_MAPPING_HTML_CAP = 32_000;
+
+async function recordFailedMapping(
+  req: RecordFailedMappingRequest,
+): Promise<RecordFailedMappingResponse> {
+  if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
+    return { ok: false, skipped: "no-supabase-config" };
+  }
+  if (
+    !req.url ||
+    typeof req.totalInputs !== "number" ||
+    typeof req.matchedInputs !== "number" ||
+    req.totalInputs <= 0 ||
+    req.matchedInputs < 0 ||
+    req.matchedInputs > req.totalInputs ||
+    typeof req.htmlStructure !== "string" ||
+    req.htmlStructure.length === 0
+  ) {
+    return { ok: false, skipped: "invalid-payload" };
+  }
+  const matchRate = req.matchedInputs / req.totalInputs;
+  const payload = {
+    url: req.url.slice(0, 2048),
+    hostname: req.hostname?.slice(0, 255) ?? null,
+    pathname: req.pathname?.slice(0, 1024) ?? null,
+    form_index: req.formIndex ?? null,
+    total_inputs: req.totalInputs,
+    matched_inputs: req.matchedInputs,
+    match_rate: matchRate,
+    html_structure: req.htmlStructure.slice(0, FAILED_MAPPING_HTML_CAP),
+    user_agent: req.userAgent?.slice(0, 500) ?? null,
+  };
+  try {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/failed_mappings`, {
+      method: "POST",
+      headers: {
+        apikey: SUPABASE_ANON_KEY,
+        Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+        "Content-Type": "application/json",
+        Prefer: "return=minimal",
+      },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      return {
+        ok: false,
+        error: `failed_mappings insert failed (${res.status}): ${text.slice(
+          0,
+          240,
+        )}`,
+      };
+    }
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (
+    !message ||
+    (message as { type?: string }).type !== "RECORD_FAILED_MAPPING"
+  ) {
+    return false;
+  }
+  recordFailedMapping(message as RecordFailedMappingRequest)
+    .then(sendResponse)
+    .catch((err) => {
+      sendResponse({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+  return true;
+});
+
 // --- Vault cloud sync (chrome.storage.local <-> Supabase user_vaults) ------
 // Local writes are pushed (debounce-free; vault edits are infrequent) and
 // remote rows are pulled on login + on demand. Pull suppresses the next push
