@@ -3,6 +3,13 @@ import DocumentParser from "./components/DocumentParser";
 import ResumePaste from "./components/ResumePaste";
 import { showToast } from "./lib/toast";
 import {
+  DEFAULT_DEALBREAKERS,
+  loadDealbreakers,
+  saveDealbreakers,
+  watchDealbreakers,
+  type Dealbreakers,
+} from "./lib/dealbreakers";
+import {
   DEFAULT_DATA,
   type FreelanceData,
   type JobsData,
@@ -360,7 +367,10 @@ export default function Popup() {
           />
         )}
         {activeTab === "jobs" && (
-          <JobsForm data={data.jobs} onChange={(field, value) => updateField("jobs", field, value)} />
+          <>
+            <JobsForm data={data.jobs} onChange={(field, value) => updateField("jobs", field, value)} />
+            <DealbreakersCard />
+          </>
         )}
         {activeTab === "rentals" && (
           <RentalsForm data={data.rentals} onChange={(field, value) => updateField("rentals", field, value)} />
@@ -1028,6 +1038,169 @@ function JobsForm({
           { value: "other", label: "Other" },
         ]}
       />
+    </div>
+  );
+}
+
+/**
+ * Dealbreakers card — shown under the Jobs profile form. Stores its
+ * own state in chrome.storage.local (separate key from the vault) so
+ * the content script can read these prefs synchronously on every
+ * page load without paying the cost of vault hydration.
+ */
+function DealbreakersCard() {
+  const [prefs, setPrefs] = useState<Dealbreakers>(DEFAULT_DEALBREAKERS);
+  const [loaded, setLoaded] = useState(false);
+  const [salaryDraft, setSalaryDraft] = useState("");
+
+  useEffect(() => {
+    let alive = true;
+    loadDealbreakers().then((next) => {
+      if (!alive) return;
+      setPrefs(next);
+      setSalaryDraft(next.minSalary > 0 ? String(next.minSalary) : "");
+      setLoaded(true);
+    });
+    const unwatch = watchDealbreakers((next) => {
+      // Sync external changes (e.g. dashboard or another popup window).
+      setPrefs(next);
+      setSalaryDraft(next.minSalary > 0 ? String(next.minSalary) : "");
+    });
+    return () => {
+      alive = false;
+      unwatch();
+    };
+  }, []);
+
+  // Debounced save: avoid hammering chrome.storage on every keystroke
+  // and avoid the toast spamming on toggle clicks. 350ms matches the
+  // vault save cadence elsewhere in this file.
+  const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    if (!loaded) return;
+    if (saveTimer.current) clearTimeout(saveTimer.current);
+    saveTimer.current = setTimeout(() => {
+      void saveDealbreakers(prefs);
+    }, 350);
+    return () => {
+      if (saveTimer.current) clearTimeout(saveTimer.current);
+    };
+  }, [prefs, loaded]);
+
+  function update<K extends keyof Dealbreakers>(
+    key: K,
+    value: Dealbreakers[K],
+  ) {
+    setPrefs((prev) => ({ ...prev, [key]: value }));
+  }
+
+  function commitSalary(raw: string) {
+    const digits = raw.replace(/[^0-9]/g, "");
+    setSalaryDraft(digits);
+    const parsed = digits ? parseInt(digits, 10) : 0;
+    update("minSalary", Number.isFinite(parsed) ? parsed : 0);
+  }
+
+  return (
+    <div className="rounded-lg border border-primary/25 bg-primary/5 p-3 space-y-2.5">
+      <div className="flex items-center gap-2">
+        <span className="inline-flex items-center justify-center w-6 h-6 rounded-md bg-primary/15 text-primary">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.2} strokeLinecap="round" strokeLinejoin="round">
+            <path d="M12 9v4" /><path d="M12 17h.01" />
+            <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z" />
+          </svg>
+        </span>
+        <div className="flex-1">
+          <h3 className="text-[12px] font-semibold text-foreground leading-tight">
+            Dealbreakers
+          </h3>
+          <p className="text-[11px] text-muted-foreground leading-tight">
+            We'll warn you when a job doesn't meet these.
+          </p>
+        </div>
+      </div>
+
+      <DealbreakerToggle
+        label="Minimum Salary"
+        description="Block jobs whose listed comp falls below this floor."
+        checked={prefs.minSalaryEnabled}
+        onChange={(v) => update("minSalaryEnabled", v)}
+      >
+        <div className="flex items-center gap-1.5 mt-1.5">
+          <span className="text-[11px] text-muted-foreground">$</span>
+          <input
+            type="text"
+            inputMode="numeric"
+            value={salaryDraft}
+            onChange={(e) => commitSalary(e.target.value)}
+            disabled={!prefs.minSalaryEnabled}
+            placeholder="120000"
+            className="flex-1 min-w-0 px-2 py-1 rounded border border-border bg-background text-xs font-mono focus:outline-none focus:ring-2 focus:ring-primary disabled:opacity-50"
+          />
+          <span className="text-[10px] text-muted-foreground">/yr</span>
+        </div>
+      </DealbreakerToggle>
+
+      <DealbreakerToggle
+        label="Remote Only"
+        description="Block jobs that require relocation or onsite work."
+        checked={prefs.remoteOnly}
+        onChange={(v) => update("remoteOnly", v)}
+      />
+
+      <DealbreakerToggle
+        label="Sponsorship Required"
+        description="Block jobs that don't sponsor visas."
+        checked={prefs.sponsorshipRequired}
+        onChange={(v) => update("sponsorshipRequired", v)}
+      />
+    </div>
+  );
+}
+
+function DealbreakerToggle({
+  label,
+  description,
+  checked,
+  onChange,
+  children,
+}: {
+  label: string;
+  description: string;
+  checked: boolean;
+  onChange: (v: boolean) => void;
+  children?: ReactNode;
+}) {
+  return (
+    <div>
+      <label className="flex items-start gap-2.5 cursor-pointer select-none">
+        <button
+          type="button"
+          role="switch"
+          aria-checked={checked}
+          onClick={() => onChange(!checked)}
+          className={`mt-0.5 relative inline-flex h-4 w-7 flex-shrink-0 rounded-full border transition-colors ${
+            checked
+              ? "bg-primary border-primary uv-glow"
+              : "bg-background border-border"
+          }`}
+        >
+          <span
+            className={`absolute top-[1px] h-2.5 w-2.5 rounded-full bg-white transition-all ${
+              checked ? "left-[13px]" : "left-[1px]"
+            }`}
+          />
+        </button>
+        <div className="flex-1 min-w-0">
+          <div className="text-[12px] font-medium text-foreground leading-tight">
+            {label}
+          </div>
+          <div className="text-[10.5px] text-muted-foreground leading-snug">
+            {description}
+          </div>
+        </div>
+      </label>
+      {children}
     </div>
   );
 }
