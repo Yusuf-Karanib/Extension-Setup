@@ -1,6 +1,14 @@
 const VAULT_KEY = "universal_vault_data";
-const API_KEY_STORAGE = "openai_api_key";
+const OPENAI_KEY_STORAGE = "openai_api_key";
+const ANTHROPIC_KEY_STORAGE = "anthropic_api_key";
+const PROVIDER_STORAGE = "ai_provider";
 const PORT_NAME = "uv-ai-generate";
+
+const OPENAI_MODEL = "gpt-4o-mini";
+const ANTHROPIC_MODEL = "claude-3-5-haiku-latest";
+const ANTHROPIC_VERSION = "2023-06-01";
+
+type AiProvider = "openai" | "anthropic";
 const KEEPALIVE_ALARM = "uv-ai-keepalive";
 
 const SUPABASE_URL = (import.meta.env.VITE_SUPABASE_URL as string | undefined) ?? "";
@@ -74,16 +82,34 @@ interface PromptInput {
 }
 
 async function loadCredentialsAndProfile(): Promise<{
+  provider: AiProvider;
   apiKey?: string;
   profileText: string;
 }> {
-  const stored = await chrome.storage.local.get([API_KEY_STORAGE, VAULT_KEY]);
-  const apiKey = stored[API_KEY_STORAGE] as string | undefined;
+  const stored = await chrome.storage.local.get([
+    OPENAI_KEY_STORAGE,
+    ANTHROPIC_KEY_STORAGE,
+    PROVIDER_STORAGE,
+    VAULT_KEY,
+  ]);
+  const rawProvider = stored[PROVIDER_STORAGE] as string | undefined;
+  const provider: AiProvider =
+    rawProvider === "anthropic" ? "anthropic" : "openai";
+  const apiKey = (
+    provider === "anthropic"
+      ? stored[ANTHROPIC_KEY_STORAGE]
+      : stored[OPENAI_KEY_STORAGE]
+  ) as string | undefined;
   const vault = stored[VAULT_KEY] as Record<string, unknown> | undefined;
   const profileText = vault
     ? JSON.stringify(vault, null, 2)
     : "(no profile saved)";
-  return { apiKey, profileText };
+  return { provider, apiKey, profileText };
+}
+
+function missingKeyError(provider: AiProvider): string {
+  const which = provider === "anthropic" ? "Anthropic" : "OpenAI";
+  return `${which} API key not set. Add one in the extension's options page.`;
 }
 
 function buildMessages(
@@ -110,49 +136,93 @@ function buildMessages(
   ];
 }
 
+async function callOpenAiOnce(
+  apiKey: string,
+  messages: { role: "system" | "user"; content: string }[],
+): Promise<GenerateAnswerResponse> {
+  const res = await fetch("https://api.openai.com/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model: OPENAI_MODEL,
+      temperature: 0.7,
+      messages,
+    }),
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    return {
+      ok: false,
+      error: `OpenAI request failed (${res.status}): ${text.slice(0, 240)}`,
+    };
+  }
+  const json = (await res.json()) as {
+    choices?: { message?: { content?: string } }[];
+  };
+  const text = json.choices?.[0]?.message?.content?.trim();
+  if (!text) return { ok: false, error: "OpenAI returned an empty response." };
+  return { ok: true, text };
+}
+
+async function callAnthropicOnce(
+  apiKey: string,
+  messages: { role: "system" | "user"; content: string }[],
+): Promise<GenerateAnswerResponse> {
+  const system = messages.find((m) => m.role === "system")?.content ?? "";
+  const userContent = messages
+    .filter((m) => m.role === "user")
+    .map((m) => m.content)
+    .join("\n\n");
+  const res = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-api-key": apiKey,
+      "anthropic-version": ANTHROPIC_VERSION,
+      "anthropic-dangerous-direct-browser-access": "true",
+    },
+    body: JSON.stringify({
+      model: ANTHROPIC_MODEL,
+      max_tokens: 1024,
+      temperature: 0.7,
+      system,
+      messages: [{ role: "user", content: userContent }],
+    }),
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    return {
+      ok: false,
+      error: `Anthropic request failed (${res.status}): ${text.slice(0, 240)}`,
+    };
+  }
+  const json = (await res.json()) as {
+    content?: { type?: string; text?: string }[];
+  };
+  const text = json.content
+    ?.filter((b) => b.type === "text")
+    .map((b) => b.text ?? "")
+    .join("")
+    .trim();
+  if (!text)
+    return { ok: false, error: "Anthropic returned an empty response." };
+  return { ok: true, text };
+}
+
 async function generateAnswerOnce(
   input: PromptInput,
 ): Promise<GenerateAnswerResponse> {
   beginGeneration();
   try {
-    const { apiKey, profileText } = await loadCredentialsAndProfile();
-    if (!apiKey) {
-      return {
-        ok: false,
-        error:
-          'OpenAI API key not set. Save one to chrome.storage.local under "openai_api_key" via the extension popup.',
-      };
-    }
-
-    const res = await fetch("https://api.openai.com/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model: "gpt-4o-mini",
-        temperature: 0.7,
-        messages: buildMessages(input, profileText),
-      }),
-    });
-
-    if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      return {
-        ok: false,
-        error: `OpenAI request failed (${res.status}): ${text.slice(0, 240)}`,
-      };
-    }
-
-    const json = (await res.json()) as {
-      choices?: { message?: { content?: string } }[];
-    };
-    const text = json.choices?.[0]?.message?.content?.trim();
-    if (!text) {
-      return { ok: false, error: "OpenAI returned an empty response." };
-    }
-    return { ok: true, text };
+    const { provider, apiKey, profileText } = await loadCredentialsAndProfile();
+    if (!apiKey) return { ok: false, error: missingKeyError(provider) };
+    const messages = buildMessages(input, profileText);
+    return provider === "anthropic"
+      ? await callAnthropicOnce(apiKey, messages)
+      : await callOpenAiOnce(apiKey, messages);
   } catch (err) {
     return {
       ok: false,
@@ -317,36 +387,61 @@ chrome.runtime.onConnect.addListener((port) => {
 
     beginGeneration();
     try {
-      const { apiKey, profileText } = await loadCredentialsAndProfile();
+      const { provider, apiKey, profileText } =
+        await loadCredentialsAndProfile();
 
       if (!apiKey) {
-        port.postMessage({
-          type: "error",
-          message:
-            'OpenAI API key not set. Save one to chrome.storage.local under "openai_api_key" via the extension popup.',
-        });
+        port.postMessage({ type: "error", message: missingKeyError(provider) });
         return;
       }
 
-      const res = await fetch("https://api.openai.com/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model: "gpt-4o-mini",
-          stream: true,
-          temperature: 0.7,
-          messages: buildMessages(req, profileText),
-        }),
-      });
+      const messages = buildMessages(req, profileText);
+
+      let res: Response;
+      if (provider === "anthropic") {
+        const system = messages.find((m) => m.role === "system")?.content ?? "";
+        const userContent = messages
+          .filter((m) => m.role === "user")
+          .map((m) => m.content)
+          .join("\n\n");
+        res = await fetch("https://api.anthropic.com/v1/messages", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-api-key": apiKey,
+            "anthropic-version": ANTHROPIC_VERSION,
+            "anthropic-dangerous-direct-browser-access": "true",
+          },
+          body: JSON.stringify({
+            model: ANTHROPIC_MODEL,
+            max_tokens: 1024,
+            temperature: 0.7,
+            stream: true,
+            system,
+            messages: [{ role: "user", content: userContent }],
+          }),
+        });
+      } else {
+        res = await fetch("https://api.openai.com/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify({
+            model: OPENAI_MODEL,
+            stream: true,
+            temperature: 0.7,
+            messages,
+          }),
+        });
+      }
 
       if (!res.ok || !res.body) {
         const text = await res.text().catch(() => "");
         port.postMessage({
           type: "error",
-          message: `OpenAI request failed (${res.status}): ${text.slice(0, 240)}`,
+          message: `${provider === "anthropic" ? "Anthropic" : "OpenAI"} request failed (${res.status}): ${text.slice(0, 240)}`,
         });
         return;
       }
@@ -371,9 +466,23 @@ chrome.runtime.onConnect.addListener((port) => {
           }
           try {
             const json = JSON.parse(data);
-            const delta = json?.choices?.[0]?.delta?.content;
-            if (typeof delta === "string" && delta.length > 0) {
-              port.postMessage({ type: "chunk", text: delta });
+            if (provider === "anthropic") {
+              // Anthropic SSE: content_block_delta events carry delta.text
+              if (
+                json?.type === "content_block_delta" &&
+                typeof json?.delta?.text === "string" &&
+                json.delta.text.length > 0
+              ) {
+                port.postMessage({ type: "chunk", text: json.delta.text });
+              } else if (json?.type === "message_stop") {
+                port.postMessage({ type: "done" });
+                return;
+              }
+            } else {
+              const delta = json?.choices?.[0]?.delta?.content;
+              if (typeof delta === "string" && delta.length > 0) {
+                port.postMessage({ type: "chunk", text: delta });
+              }
             }
           } catch {
             // ignore partial JSON chunks
