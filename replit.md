@@ -23,7 +23,8 @@ pnpm workspace monorepo using TypeScript. Contains a Chrome Extension (Manifest 
 - **Target**: Chrome Extension Manifest V3
 - **Permissions**: `storage`, `activeTab`, `scripting`
 - **Entry points**:
-  - `popup.html` + `src/main.tsx` → popup UI (Universal Vault — 4-tab profile form + PDF importer)
+  - `popup.html` + `src/main.tsx` → popup UI (Universal Vault — 4 profile tabs + Q&A + Networking; PDF importer; Mass Submit queue)
+    - **Networking tab** (`NetworkingPanel` in `Popup.tsx`): reads active tab via `chrome.tabs.query`, runs `guessCompanyFromTitle()` heuristic (`Role at|@ Company` regex → split on `|·-—`, prefer shorter side, strip `careers/jobs/hiring/apply` via `stripAtsSuffixes`), editable company input. "Find recruiters & hiring managers" → background `FIND_CONTACTS` (domainType: `Job`) returns up to 3 LLM-suggested contacts + always-present `site:linkedin.com/in` Google search URL fallback. Per-contact "Generate referral request" → `DRAFT_OUTREACH` with `intent: "referral"` (new) producing a 2–4 sentence, <600-char LinkedIn DM. Editable textarea, Copy / Open LinkedIn (`"name" "company" site:linkedin.com/in` Google search) / Regenerate. Per-contact state keyed by `${index}::${name}::${role}` to prevent collisions on duplicate model emissions; `sessionRef` monotonic id discards stale FIND/DRAFT responses if the user re-runs Find-Contacts mid-flight. Bypasses content-script privacy/dealbreaker gates (popup is user-initiated).
   - `dashboard.html` + `src/dashboard-entry.tsx` → full-page Application Tracker (Kanban)
   - `src/content.ts` → content script (IIFE bundle, autofill on any web form)
 - **manifest.json**: lives in `public/` and is copied to `dist/` on build
