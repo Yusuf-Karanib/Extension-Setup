@@ -929,6 +929,301 @@ import {
       processInput(el);
     });
     hookSameOriginIframes(root, iframeChain);
+    scheduleFormEvaluation();
+  }
+
+  // --- Failed-mapping telemetry --------------------------------------------
+  // After the DOM settles we evaluate each form: if < 50% of its fillable
+  // inputs were matched by the mapping dictionary, send a sanitised HTML
+  // snapshot to Supabase so we can grow the dictionary for that portal.
+
+  const FAILED_MAPPING_THRESHOLD = 0.5;
+  const FAILED_MAPPING_MIN_INPUTS = 3;
+  const FAILED_MAPPING_DEDUP_MS = 7 * 24 * 60 * 60 * 1000;
+  const FAILED_MAPPING_DEDUP_KEY = "uv_failed_mapping_reports";
+  const FAILED_MAPPING_HTML_CAP = 32_000;
+  const FAILED_MAPPING_SETTLE_MS = 2500;
+
+  let formEvalTimer: number | null = null;
+
+  function scheduleFormEvaluation(): void {
+    if (formEvalTimer != null) {
+      clearTimeout(formEvalTimer);
+    }
+    formEvalTimer = window.setTimeout(() => {
+      formEvalTimer = null;
+      evaluateFormMappings().catch(() => {
+        // ignore — telemetry is best-effort
+      });
+    }, FAILED_MAPPING_SETTLE_MS);
+  }
+
+  // Whitelist of attributes worth keeping for mapping-dictionary work.
+  // Everything else (placeholder, aria-*, title, alt, label text, data-*,
+  // class, style, src, on*) is dropped to avoid leaking user-specific text.
+  const TELEMETRY_ALLOWED_ATTRS = new Set([
+    "id",
+    "name",
+    "type",
+    "autocomplete",
+    "role",
+    "inputmode",
+    "for",
+    "required",
+    "maxlength",
+    "minlength",
+    "pattern",
+    "multiple",
+    "accept",
+    "tabindex",
+    "step",
+    "min",
+    "max",
+  ]);
+
+  function sanitizeFormHtml(form: Element): string {
+    let clone: Element;
+    try {
+      clone = form.cloneNode(true) as Element;
+    } catch {
+      return "";
+    }
+    clone
+      .querySelectorAll(
+        "script, style, svg, noscript, iframe, img, video, audio, picture, canvas, link, meta",
+      )
+      .forEach((n) => n.remove());
+    const walk = (node: Element) => {
+      Array.from(node.attributes).forEach((attr) => {
+        if (!TELEMETRY_ALLOWED_ATTRS.has(attr.name)) {
+          node.removeAttribute(attr.name);
+          return;
+        }
+        if (attr.value && attr.value.length > 256) {
+          node.setAttribute(attr.name, attr.value.slice(0, 256));
+        }
+      });
+      Array.from(node.children).forEach(walk);
+      // Strip text + comment nodes — labels/legends often interpolate user
+      // data ("Hi John, confirm your email") which we must not exfiltrate.
+      Array.from(node.childNodes).forEach((child) => {
+        if (child.nodeType === Node.TEXT_NODE) {
+          (child as Text).data = "";
+        } else if (child.nodeType === Node.COMMENT_NODE) {
+          child.parentNode?.removeChild(child);
+        }
+      });
+      if (
+        node instanceof HTMLInputElement ||
+        node instanceof HTMLTextAreaElement
+      ) {
+        try {
+          (node as HTMLInputElement | HTMLTextAreaElement).value = "";
+        } catch {
+          // ignore
+        }
+      }
+    };
+    walk(clone);
+    let html = clone.outerHTML;
+    if (html.length > FAILED_MAPPING_HTML_CAP) {
+      html = html.slice(0, FAILED_MAPPING_HTML_CAP);
+    }
+    return html;
+  }
+
+  interface DedupEntry {
+    lastAt: number;
+  }
+
+  function getDedupMap(): Promise<Record<string, DedupEntry>> {
+    return new Promise((resolve) => {
+      try {
+        chrome.storage.local.get([FAILED_MAPPING_DEDUP_KEY], (stored) => {
+          void chrome.runtime.lastError;
+          resolve(
+            (stored?.[FAILED_MAPPING_DEDUP_KEY] ?? {}) as Record<
+              string,
+              DedupEntry
+            >,
+          );
+        });
+      } catch {
+        resolve({});
+      }
+    });
+  }
+
+  function persistDedupMap(map: Record<string, DedupEntry>): void {
+    try {
+      chrome.storage.local.set({ [FAILED_MAPPING_DEDUP_KEY]: map }, () => {
+        void chrome.runtime.lastError;
+      });
+    } catch {
+      // ignore
+    }
+  }
+
+  async function alreadyReported(reportKey: string): Promise<boolean> {
+    const map = await getDedupMap();
+    const entry = map[reportKey];
+    if (!entry) return false;
+    return Date.now() - entry.lastAt < FAILED_MAPPING_DEDUP_MS;
+  }
+
+  async function markReported(reportKey: string): Promise<void> {
+    const map = await getDedupMap();
+    const now = Date.now();
+    Object.keys(map).forEach((k) => {
+      if (now - map[k].lastAt > FAILED_MAPPING_DEDUP_MS) delete map[k];
+    });
+    map[reportKey] = { lastAt: now };
+    persistDedupMap(map);
+  }
+
+  async function unmarkReported(reportKey: string): Promise<void> {
+    const map = await getDedupMap();
+    if (map[reportKey] === undefined) return;
+    delete map[reportKey];
+    persistDedupMap(map);
+  }
+
+  // In-memory lock to avoid re-entrant reports inside this frame between
+  // `alreadyReported` (read) and `markReported` (write). Storage lookups are
+  // async so two concurrent evaluations could both see "not reported" and
+  // both fire — the in-flight Set short-circuits that.
+  const inFlightReports = new Set<string>();
+
+  function countFormMatches(form: Element): {
+    total: number;
+    matched: number;
+  } {
+    const inputs = deepQueryAll(form, "input, textarea").filter(
+      isFillableInput,
+    );
+    const total = inputs.length;
+    const matched = inputs.filter(
+      (el) => el.getAttribute(PROCESSED_ATTR) === "matched",
+    ).length;
+    return { total, matched };
+  }
+
+  async function reportFailedMapping(args: {
+    formIndex: number | null;
+    total: number;
+    matched: number;
+    html: string;
+  }): Promise<void> {
+    if (!args.html) return;
+    if (typeof chrome === "undefined" || !chrome.runtime?.sendMessage) return;
+    const reportKey = `${location.hostname}|${location.pathname}|f${args.formIndex ?? "doc"}`;
+    if (inFlightReports.has(reportKey)) return;
+    if (await alreadyReported(reportKey)) return;
+
+    inFlightReports.add(reportKey);
+    let markedPersisted = false;
+    try {
+      await markReported(reportKey);
+      markedPersisted = true;
+
+      const response = await new Promise<
+        { ok?: boolean; error?: string; skipped?: string } | undefined
+      >((resolve) => {
+        try {
+          chrome.runtime.sendMessage(
+            {
+              type: "RECORD_FAILED_MAPPING",
+              url: location.href,
+              hostname: location.hostname,
+              pathname: location.pathname,
+              formIndex: args.formIndex,
+              totalInputs: args.total,
+              matchedInputs: args.matched,
+              htmlStructure: args.html,
+              userAgent: navigator.userAgent,
+            },
+            (resp: unknown) => {
+              void chrome.runtime.lastError;
+              resolve(
+                resp as
+                  | { ok?: boolean; error?: string; skipped?: string }
+                  | undefined,
+              );
+            },
+          );
+        } catch {
+          resolve(undefined);
+        }
+      });
+
+      // Roll back the dedup mark if the insert was rejected for a transient
+      // reason. `skipped` outcomes (no Supabase config, validation failure)
+      // are treated as terminal — retrying won't help until config changes,
+      // and we don't want to spam.
+      if (!response?.ok && !response?.skipped && markedPersisted) {
+        await unmarkReported(reportKey);
+      }
+    } catch {
+      if (markedPersisted) {
+        await unmarkReported(reportKey).catch(() => {
+          // ignore
+        });
+      }
+    } finally {
+      inFlightReports.delete(reportKey);
+    }
+  }
+
+  async function evaluateFormMappings(): Promise<void> {
+    // Only evaluate roots owned by this frame's document — child frames have
+    // their own content script and report independently with their own URL.
+    const candidateRoots: Array<Document | ShadowRoot> = [];
+    managedRoots.forEach((entry, root) => {
+      if (!entry.hostIframe) candidateRoots.push(root);
+    });
+    if (!candidateRoots.includes(document)) candidateRoots.push(document);
+
+    const seen = new Set<Element>();
+    const forms: Element[] = [];
+    for (const root of candidateRoots) {
+      deepQueryAll(root, "form").forEach((form) => {
+        if (seen.has(form)) return;
+        seen.add(form);
+        forms.push(form);
+      });
+    }
+
+    if (forms.length === 0) {
+      const inputs = deepQueryAll(document, "input, textarea").filter(
+        isFillableInput,
+      );
+      if (inputs.length < FAILED_MAPPING_MIN_INPUTS) return;
+      const matched = inputs.filter(
+        (el) => el.getAttribute(PROCESSED_ATTR) === "matched",
+      ).length;
+      if (matched / inputs.length >= FAILED_MAPPING_THRESHOLD) return;
+      if (!document.body) return;
+      await reportFailedMapping({
+        formIndex: null,
+        total: inputs.length,
+        matched,
+        html: sanitizeFormHtml(document.body),
+      });
+      return;
+    }
+
+    for (let i = 0; i < forms.length; i++) {
+      const form = forms[i];
+      const { total, matched } = countFormMatches(form);
+      if (total < FAILED_MAPPING_MIN_INPUTS) continue;
+      if (matched / total >= FAILED_MAPPING_THRESHOLD) continue;
+      await reportFailedMapping({
+        formIndex: i,
+        total,
+        matched,
+        html: sanitizeFormHtml(form),
+      });
+    }
   }
 
   function hookSameOriginIframes(

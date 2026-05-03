@@ -28,6 +28,20 @@ export interface ApplicationRow {
   created_at?: string | null;
 }
 
+export interface FailedMappingRow {
+  id: string;
+  url: string;
+  hostname: string | null;
+  pathname: string | null;
+  form_index: number | null;
+  total_inputs: number;
+  matched_inputs: number;
+  match_rate: number;
+  html_structure: string;
+  user_agent: string | null;
+  reported_at: string;
+}
+
 export interface UserVaultRow {
   user_id: string;
   payload: string;
@@ -51,6 +65,14 @@ export type Database = {
         Row: UserVaultRow;
         Insert: Omit<UserVaultRow, "updated_at"> & { updated_at?: string };
         Update: Partial<UserVaultRow>;
+      };
+      failed_mappings: {
+        Row: FailedMappingRow;
+        Insert: Omit<FailedMappingRow, "id" | "reported_at"> & {
+          id?: string;
+          reported_at?: string;
+        };
+        Update: Partial<FailedMappingRow>;
       };
     };
   };
