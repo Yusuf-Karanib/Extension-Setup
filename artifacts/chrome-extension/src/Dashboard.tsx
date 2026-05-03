@@ -92,8 +92,8 @@ const DOMAIN_META: Record<
 > = {
   Job: {
     label: "Job",
-    bg: "bg-indigo-50",
-    text: "text-indigo-700",
+    bg: "bg-primary/10",
+    text: "text-primary",
     emoji: "💼",
   },
   Rental: {
@@ -208,7 +208,7 @@ export default function Dashboard() {
       <header className="sticky top-0 z-10 bg-white/80 backdrop-blur border-b border-slate-200">
         <div className="max-w-[1600px] mx-auto px-6 py-4 flex items-center gap-4">
           <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-lg bg-gradient-to-br from-indigo-600 to-violet-600 flex items-center justify-center text-white shadow-md">
+            <div className="w-9 h-9 rounded-lg bg-gradient-to-br from-cyan-500 via-sky-500 to-blue-600 flex items-center justify-center text-white shadow-md">
               <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth={2}>
                 <path strokeLinecap="round" strokeLinejoin="round" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2" />
               </svg>
@@ -243,7 +243,7 @@ export default function Dashboard() {
                     placeholder="Search…"
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
-                    className="h-9 w-56 pl-8 pr-3 rounded-md border border-slate-200 bg-white text-sm placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
+                    className="h-9 w-56 pl-8 pr-3 rounded-md border border-slate-200 bg-white text-sm placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent"
                   />
                 </div>
 
@@ -252,7 +252,7 @@ export default function Dashboard() {
                   onChange={(e) =>
                     setDomainFilter(e.target.value as "all" | ApplicationDomain)
                   }
-                  className="h-9 px-2.5 rounded-md border border-slate-200 bg-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
+                  className="h-9 px-2.5 rounded-md border border-slate-200 bg-white text-sm focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent"
                 >
                   <option value="all">All domains</option>
                   <option value="Job">Job</option>
@@ -343,7 +343,7 @@ function TabButton({
       className={
         "px-4 py-2 text-sm font-medium border-b-2 -mb-px transition-colors " +
         (active
-          ? "border-indigo-600 text-indigo-700"
+          ? "border-primary text-primary"
           : "border-transparent text-slate-500 hover:text-slate-800")
       }
     >
@@ -408,7 +408,7 @@ function ApplicationCard({ row }: { row: ApplicationRow }) {
       emoji: "📄",
     };
   return (
-    <article className="group rounded-lg border border-slate-200 bg-white px-3.5 py-3 hover:border-indigo-300 hover:shadow-md transition-all cursor-default">
+    <article className="group rounded-lg border border-slate-200 bg-white px-3.5 py-3 hover:border-primary/40 hover:shadow-md transition-all cursor-default">
       <div className="flex items-start justify-between gap-2 mb-2">
         <h3 className="font-semibold text-sm text-slate-900 leading-snug line-clamp-2">
           {row.company_name || "Untitled"}
@@ -432,7 +432,7 @@ function ApplicationCard({ row }: { row: ApplicationRow }) {
             href={row.url}
             target="_blank"
             rel="noreferrer noopener"
-            className="text-indigo-600 hover:text-indigo-700 hover:underline truncate max-w-[140px]"
+            className="text-primary hover:text-primary hover:underline truncate max-w-[140px]"
             onClick={(e) => e.stopPropagation()}
           >
             {hostname(row.url)}
@@ -711,7 +711,7 @@ function MassApplyForm({
         placeholder={"https://jobs.example.com/apply/123\nhttps://other.example.com/apply, https://third.example.com/apply"}
         rows={5}
         spellCheck={false}
-        className="w-full text-sm font-mono rounded-md border border-slate-200 bg-white px-3 py-2 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent resize-y"
+        className="w-full text-sm font-mono rounded-md border border-slate-200 bg-white px-3 py-2 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent resize-y"
       />
 
       <div className="flex flex-wrap items-center gap-3">
@@ -722,7 +722,7 @@ function MassApplyForm({
             onChange={(e) =>
               setDomain(e.target.value as SubmissionQueueDomain)
             }
-            className="h-8 px-2 rounded-md border border-slate-200 bg-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
+            className="h-8 px-2 rounded-md border border-slate-200 bg-white text-sm focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent"
           >
             {QUEUE_DOMAINS.map((d) => (
               <option key={d} value={d}>
@@ -753,7 +753,7 @@ function MassApplyForm({
         <button
           onClick={handleSubmit}
           disabled={submitting || parsed.urls.length === 0 || overLimit}
-          className="h-9 px-4 rounded-md bg-indigo-600 text-white text-sm font-medium hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed"
+          className="h-9 px-4 rounded-md bg-primary text-white text-sm font-medium hover:bg-primary/100 disabled:opacity-50 disabled:cursor-not-allowed"
         >
           {submitting
             ? "Queueing…"
@@ -914,7 +914,7 @@ function QueueRow({ row }: { row: SubmissionQueueRow }) {
           href={row.target_url}
           target="_blank"
           rel="noreferrer noopener"
-          className="text-indigo-600 hover:underline break-all"
+          className="text-primary hover:underline break-all"
           title={row.target_url}
         >
           {hostname(row.target_url)}
@@ -1291,7 +1291,7 @@ function DiscoveryAuthed({ session }: { session: ExtensionSession }) {
           onChange={(e) =>
             setDomainFilter(e.target.value as "all" | SubmissionQueueDomain)
           }
-          className="h-8 px-2 rounded-md border border-slate-200 bg-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
+          className="h-8 px-2 rounded-md border border-slate-200 bg-white text-sm focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent"
         >
           <option value="all">All domains</option>
           {QUEUE_DOMAINS.map((d) => (
@@ -1415,8 +1415,8 @@ function DiscoveryListingRow({
             (status.kind === "queued"
               ? "bg-emerald-600 text-white cursor-default"
               : status.kind === "queueing"
-                ? "bg-indigo-300 text-white cursor-wait"
-                : "bg-indigo-600 text-white hover:bg-indigo-500")
+                ? "bg-primary/50 text-white cursor-wait"
+                : "bg-primary text-white hover:bg-primary/100")
           }
         >
           {buttonLabel}

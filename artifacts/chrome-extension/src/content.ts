@@ -3795,6 +3795,97 @@ import {
 
   let submissionInFlight = false;
 
+  /**
+   * One-shot, closed-shadow-DOM toast for "Application tracked".
+   * Mirrors the outreach panel's isolation strategy: the host node
+   * is appended directly to <html>, the styles live inside a closed
+   * shadow root, and the whole thing tears itself down on dismiss
+   * or auto-timeout. Caller is responsible for the privacy gate.
+   */
+  function showApplicationTrackedToast(companyName: string): void {
+    try {
+      const host = document.createElement("div");
+      // Defensive: page CSS resets shouldn't reach into a closed
+      // shadow root, but explicit isolation here is cheap insurance.
+      host.style.cssText =
+        "all: initial; position: fixed; right: 16px; bottom: 16px; z-index: 2147483646;";
+      const root = host.attachShadow({ mode: "closed" });
+      root.innerHTML = `
+        <style>
+          @keyframes uv-in { from { opacity: 0; transform: translateY(8px) scale(.98) } to { opacity: 1; transform: none } }
+          @keyframes uv-out { to { opacity: 0; transform: translateY(8px) scale(.98) } }
+          .t {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            min-width: 240px; max-width: 360px;
+            padding: 10px 12px;
+            border-radius: 10px;
+            background: linear-gradient(180deg, hsl(222 47% 8%) 0%, hsl(222 47% 10%) 100%);
+            border: 1px solid hsl(217 33% 17%);
+            color: hsl(210 30% 96%);
+            font-size: 13px; line-height: 1.4;
+            box-shadow: 0 10px 30px -8px rgba(0,0,0,.6),
+                        0 0 0 1px hsl(198 100% 55% / .15),
+                        0 12px 28px -10px hsl(198 100% 55% / .45);
+            display: flex; align-items: flex-start; gap: 10px;
+            animation: uv-in 220ms cubic-bezier(.16,1,.3,1);
+          }
+          .t.leave { animation: uv-out 180ms ease forwards; }
+          .icon {
+            width: 18px; height: 18px; flex-shrink: 0;
+            display: inline-flex; align-items: center; justify-content: center;
+            border-radius: 6px; margin-top: 1px;
+            background: hsl(160 84% 45% / .18);
+            color: hsl(160 84% 65%);
+          }
+          .body { flex: 1; min-width: 0; }
+          .title { font-weight: 600; }
+          .desc { margin-top: 2px; color: hsl(215 20% 70%); font-size: 12px;
+                  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+          .close {
+            all: unset; cursor: pointer; color: hsl(215 20% 70%);
+            width: 20px; height: 20px; border-radius: 6px; flex-shrink: 0;
+            display: inline-flex; align-items: center; justify-content: center;
+          }
+          .close:hover { background: hsl(217 33% 17%); color: hsl(210 30% 96%); }
+        </style>
+        <div class="t" role="status" aria-live="polite">
+          <span class="icon">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+          </span>
+          <div class="body">
+            <div class="title">Application tracked</div>
+            <div class="desc"></div>
+          </div>
+          <button class="close" type="button" aria-label="Dismiss">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+          </button>
+        </div>
+      `;
+      // Set the company name via textContent to avoid HTML injection
+      // — a malicious listing page could pick a hostile company name.
+      const desc = root.querySelector(".desc");
+      if (desc) desc.textContent = `Saved to your tracker · ${companyName}`;
+
+      const target = document.documentElement || document.body;
+      if (!target) return;
+      target.appendChild(host);
+
+      let dismissed = false;
+      const dismiss = (): void => {
+        if (dismissed) return;
+        dismissed = true;
+        const t = root.querySelector(".t");
+        t?.classList.add("leave");
+        setTimeout(() => host.remove(), 220);
+      };
+      root.querySelector(".close")?.addEventListener("click", dismiss);
+      setTimeout(dismiss, 3500);
+    } catch (err) {
+      // Toast is purely cosmetic — never block the success path.
+      console.warn("[Universal Vault] toast injection failed:", err);
+    }
+  }
+
   function handleSubmissionDetected(): void {
     if (submissionInFlight) return;
     // Telemetry — including company-name extraction and sending to the
@@ -3849,7 +3940,15 @@ import {
                 lastError?.message || response?.error,
               );
             }
+            return;
           }
+          // Success: surface a one-shot in-page toast so the user
+          // gets feedback that we noticed the submission. Re-check
+          // privacy first — `watchPrivacy` may have flipped the host
+          // to disabled in the time it took the background to round
+          // trip, and a toast injected after that would be a leak.
+          if (extensionDisabled) return;
+          showApplicationTrackedToast(companyName);
         },
       );
     } catch (err) {

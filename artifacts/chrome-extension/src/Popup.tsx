@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import DocumentParser from "./components/DocumentParser";
 import ResumePaste from "./components/ResumePaste";
+import { showToast } from "./lib/toast";
 import {
   DEFAULT_DATA,
   type FreelanceData,
@@ -166,10 +167,19 @@ export default function Popup() {
     if (saveTimer.current) clearTimeout(saveTimer.current);
     const snapshot = personaState;
     saveTimer.current = setTimeout(async () => {
-      await savePersonaState(snapshot);
-      setSaveStatus("saved");
-      if (statusTimer.current) clearTimeout(statusTimer.current);
-      statusTimer.current = setTimeout(() => setSaveStatus("idle"), 1500);
+      try {
+        await savePersonaState(snapshot);
+        setSaveStatus("saved");
+        if (statusTimer.current) clearTimeout(statusTimer.current);
+        statusTimer.current = setTimeout(() => setSaveStatus("idle"), 1500);
+      } catch (err) {
+        setSaveStatus("idle");
+        showToast({
+          kind: "error",
+          title: "Couldn't save vault",
+          description: err instanceof Error ? err.message : "Try again.",
+        });
+      }
     }, 400);
     return () => {
       if (saveTimer.current) clearTimeout(saveTimer.current);
@@ -242,7 +252,7 @@ export default function Popup() {
 
   return (
     <div className="w-[400px] min-h-[520px] bg-white font-sans text-sm text-gray-800 flex flex-col">
-      <header className="bg-gradient-to-r from-indigo-600 to-violet-600 px-4 py-3 flex items-center gap-2">
+      <header className="bg-gradient-to-r from-cyan-500 via-sky-500 to-blue-600 px-4 py-3 flex items-center gap-2">
         <div className="w-7 h-7 rounded-md bg-white/20 flex items-center justify-center">
           <svg className="w-4 h-4 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth={2}>
             <path strokeLinecap="round" strokeLinejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
@@ -250,7 +260,7 @@ export default function Popup() {
         </div>
         <div className="flex-1">
           <h1 className="text-white font-semibold leading-tight tracking-tight">Universal Vault</h1>
-          <p className="text-indigo-100 text-[11px] leading-tight">Your details, ready to autofill</p>
+          <p className="text-cyan-100 text-[11px] leading-tight">Your details, ready to autofill</p>
         </div>
         <SaveStatusBadge status={saveStatus} />
         <button
@@ -315,14 +325,14 @@ export default function Popup() {
               onClick={() => setActiveTab(tab.id)}
               className={`flex flex-col items-center justify-center gap-1 py-2.5 text-xs font-medium transition-colors relative ${
                 isActive
-                  ? "text-indigo-600 bg-white"
+                  ? "text-primary bg-white"
                   : "text-gray-500 hover:text-gray-800 hover:bg-gray-100"
               }`}
             >
               {tab.icon}
               <span>{tab.label}</span>
               {isActive && (
-                <span className="absolute bottom-0 left-2 right-2 h-0.5 bg-indigo-600 rounded-t-full" />
+                <span className="absolute bottom-0 left-2 right-2 h-0.5 bg-primary rounded-t-full" />
               )}
             </button>
           );
@@ -605,7 +615,7 @@ function MassSubmitPanel({ vault, vaultId, onClose }: MassSubmitPanelProps) {
             value={backendUrl}
             onChange={(e) => setBackendUrl(e.target.value)}
             placeholder="https://your-api.replit.app"
-            className="flex-1 min-w-0 px-2 py-1.5 rounded border border-slate-300 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            className="flex-1 min-w-0 px-2 py-1.5 rounded border border-slate-300 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-primary"
           />
           <button
             type="button"
@@ -626,7 +636,7 @@ function MassSubmitPanel({ vault, vaultId, onClose }: MassSubmitPanelProps) {
           placeholder="Bearer token (matches MASS_SUBMIT_TOKEN on backend)"
           autoComplete="off"
           spellCheck={false}
-          className="w-full mt-1.5 px-2 py-1.5 rounded border border-slate-300 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
+          className="w-full mt-1.5 px-2 py-1.5 rounded border border-slate-300 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-primary"
         />
         <p className="text-[10px] text-slate-500">
           Points at the API server that runs the Puppeteer worker. The active
@@ -645,13 +655,13 @@ function MassSubmitPanel({ vault, vaultId, onClose }: MassSubmitPanelProps) {
           onChange={(e) => setUrlsText(e.target.value)}
           rows={5}
           placeholder={"https://example.com/jobs/123/apply\nhttps://example.com/jobs/124/apply"}
-          className="w-full px-2 py-1.5 rounded border border-slate-300 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
+          className="w-full px-2 py-1.5 rounded border border-slate-300 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-primary"
         />
         <button
           type="button"
           onClick={handleSubmit}
           disabled={submitting || !savedBackendUrl || !urlsText.trim()}
-          className="w-full px-3 py-2 rounded bg-indigo-600 text-white text-xs font-semibold hover:bg-indigo-700 disabled:opacity-40 transition"
+          className="w-full px-3 py-2 rounded bg-primary text-white text-xs font-semibold hover:brightness-110 disabled:opacity-40 transition"
         >
           {submitting ? "Queuing…" : "Send to cloud worker"}
         </button>
@@ -700,7 +710,7 @@ function MassSubmitJobCard({ job }: { job: MassSubmitJob }) {
 
   const statusColor =
     job.status === "running"
-      ? "text-indigo-700 bg-indigo-50 border-indigo-200"
+      ? "text-primary bg-primary/10 border-primary/30"
       : job.status === "succeeded"
         ? "text-emerald-700 bg-emerald-50 border-emerald-200"
         : job.status === "failed"
@@ -730,7 +740,7 @@ function MassSubmitJobCard({ job }: { job: MassSubmitJob }) {
             {counts.run + counts.queue > 0 && (
               <>
                 {" · "}
-                <span className="text-indigo-700">
+                <span className="text-primary">
                   {counts.run + counts.queue} pending
                 </span>
               </>
@@ -803,7 +813,7 @@ function PersonaSwitcher({
         id="uv-persona-select"
         value={state.activePersonaId}
         onChange={(e) => onSelect(e.target.value)}
-        className="flex-1 min-w-0 rounded-md border border-gray-200 bg-white px-2 py-1 text-xs font-medium text-gray-800 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
+        className="flex-1 min-w-0 rounded-md border border-gray-200 bg-white px-2 py-1 text-xs font-medium text-gray-800 focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent"
         title="Switch active persona"
       >
         {state.personas.map((p) => (
@@ -853,7 +863,7 @@ function PersonaIconButton({
       aria-label={title}
       onClick={onClick}
       disabled={disabled}
-      className="inline-flex items-center justify-center w-7 h-7 rounded-md text-gray-500 hover:text-indigo-600 hover:bg-indigo-50 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-gray-500 transition-colors"
+      className="inline-flex items-center justify-center w-7 h-7 rounded-md text-gray-500 hover:text-primary hover:bg-primary/10 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-gray-500 transition-colors"
     >
       {children}
     </button>
@@ -862,12 +872,12 @@ function PersonaIconButton({
 
 function SaveStatusBadge({ status }: { status: "idle" | "saving" | "saved" }) {
   if (status === "idle") {
-    return <span className="text-indigo-100 text-[11px] font-medium">Vault</span>;
+    return <span className="text-cyan-100 text-[11px] font-medium">Vault</span>;
   }
   if (status === "saving") {
     return (
-      <span className="flex items-center gap-1 text-indigo-100 text-[11px] font-medium">
-        <span className="w-1.5 h-1.5 rounded-full bg-indigo-200 animate-pulse" />
+      <span className="flex items-center gap-1 text-cyan-100 text-[11px] font-medium">
+        <span className="w-1.5 h-1.5 rounded-full bg-cyan-200 animate-pulse" />
         Saving
       </span>
     );
@@ -910,7 +920,7 @@ function Field({ label, name, value, onChange, placeholder, type = "text", prefi
           value={value}
           onChange={(e) => onChange(e.target.value)}
           placeholder={placeholder}
-          className={`w-full rounded-md border border-gray-200 bg-white py-2 pr-3 text-sm placeholder:text-gray-300 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent transition-shadow ${
+          className={`w-full rounded-md border border-gray-200 bg-white py-2 pr-3 text-sm placeholder:text-gray-300 focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent transition-shadow ${
             prefix ? "pl-7" : "pl-3"
           }`}
         />
@@ -937,7 +947,7 @@ function SelectField({ label, name, value, onChange, options }: SelectFieldProps
         id={name}
         value={value}
         onChange={(e) => onChange(e.target.value)}
-        className="w-full rounded-md border border-gray-200 bg-white px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
+        className="w-full rounded-md border border-gray-200 bg-white px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent"
       >
         <option value="">Select…</option>
         {options.map((opt) => (
@@ -971,7 +981,7 @@ function TextareaField({ label, name, value, onChange, placeholder, rows = 2 }: 
         onChange={(e) => onChange(e.target.value)}
         placeholder={placeholder}
         rows={rows}
-        className="w-full rounded-md border border-gray-200 bg-white px-3 py-2 text-sm placeholder:text-gray-300 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent resize-none"
+        className="w-full rounded-md border border-gray-200 bg-white px-3 py-2 text-sm placeholder:text-gray-300 focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent resize-none"
       />
     </div>
   );
@@ -1219,11 +1229,11 @@ function CustomQAEditor() {
 
   return (
     <div className="space-y-3">
-      <div className="rounded-md bg-indigo-50 border border-indigo-100 p-3">
-        <p className="text-[12px] text-indigo-900 font-semibold leading-snug">
+      <div className="rounded-md bg-primary/10 border border-primary/25 p-3">
+        <p className="text-[12px] text-primary font-semibold leading-snug">
           Custom answers for free-form questions
         </p>
-        <p className="text-[11px] text-indigo-700/80 leading-snug mt-0.5">
+        <p className="text-[11px] text-primary/80 leading-snug mt-0.5">
           When a form asks something not in your vault, we fuzzy-match the
           label against these saved questions and auto-fill your answer.
         </p>
@@ -1269,7 +1279,7 @@ function CustomQAEditor() {
                   updatePair(pair.id, { question: e.target.value })
                 }
                 placeholder="e.g. Are you willing to relocate?"
-                className="w-full rounded-md border border-gray-200 bg-white px-3 py-2 text-xs placeholder:text-gray-300 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
+                className="w-full rounded-md border border-gray-200 bg-white px-3 py-2 text-xs placeholder:text-gray-300 focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent"
               />
             </div>
             <div>
@@ -1287,7 +1297,7 @@ function CustomQAEditor() {
                 }
                 placeholder="e.g. Yes, to London or Dubai."
                 rows={2}
-                className="w-full rounded-md border border-gray-200 bg-white px-3 py-2 text-xs placeholder:text-gray-300 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent resize-none"
+                className="w-full rounded-md border border-gray-200 bg-white px-3 py-2 text-xs placeholder:text-gray-300 focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent resize-none"
               />
             </div>
           </div>
@@ -1297,7 +1307,7 @@ function CustomQAEditor() {
       <button
         onClick={addPair}
         type="button"
-        className="w-full inline-flex items-center justify-center gap-1.5 rounded-md border border-dashed border-indigo-300 bg-indigo-50/40 hover:bg-indigo-50 text-indigo-700 text-xs font-medium py-2 transition-colors"
+        className="w-full inline-flex items-center justify-center gap-1.5 rounded-md border border-dashed border-primary/40 bg-primary/5 hover:bg-primary/10 text-primary text-xs font-medium py-2 transition-colors"
       >
         <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth={2.5}>
           <path strokeLinecap="round" strokeLinejoin="round" d="M12 4v16m8-8H4" />
@@ -1410,7 +1420,7 @@ function MatchScore({ vault }: { vault: VaultData }) {
       <div className="flex items-center gap-3 p-3">
         {loading ? (
           <div className="w-14 h-14 flex items-center justify-center">
-            <span className="w-5 h-5 border-2 border-gray-200 border-t-indigo-500 rounded-full animate-spin" />
+            <span className="uv-spinner uv-spinner-lg" aria-label="Analyzing" />
           </div>
         ) : match ? (
           <div className={`relative w-14 h-14 rounded-full flex items-center justify-center ${colors.bg}`}>
@@ -1456,7 +1466,7 @@ function MatchScore({ vault }: { vault: VaultData }) {
               type="button"
               onClick={analyze}
               disabled={loading}
-              className="text-[11px] font-medium text-indigo-600 hover:text-indigo-700 disabled:text-gray-300 disabled:cursor-not-allowed"
+              className="text-[11px] font-medium text-primary hover:text-primary disabled:text-gray-300 disabled:cursor-not-allowed"
               title="Re-analyze the active page"
             >
               {loading ? "Analyzing…" : "Refresh"}
