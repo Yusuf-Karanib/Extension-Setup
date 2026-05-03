@@ -934,7 +934,7 @@ function PrivacyPanel() {
                 key={cat}
                 className={`flex items-start gap-3 p-3 rounded-lg border cursor-pointer transition ${
                   checked
-                    ? "border-indigo-300 bg-indigo-50/60"
+                    ? "border-primary/40 bg-primary/10"
                     : "border-slate-200 bg-white hover:bg-slate-50"
                 }`}
               >
@@ -943,7 +943,7 @@ function PrivacyPanel() {
                   checked={checked}
                   disabled={!loaded}
                   onChange={() => toggleSensitive(cat)}
-                  className="mt-1 accent-indigo-600"
+                  className="mt-1 accent-sky-500"
                 />
                 <div className="flex-1">
                   <div className="text-sm font-medium text-slate-800">
@@ -990,13 +990,13 @@ function PrivacyPanel() {
             }}
             disabled={!loaded}
             placeholder="bank.com or https://bank.com/login"
-            className="flex-1 px-3 py-2 rounded-lg border border-slate-200 bg-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 disabled:opacity-50"
+            className="flex-1 px-3 py-2 rounded-lg border border-slate-200 bg-white text-sm focus:outline-none focus:ring-2 focus:ring-primary focus:border-primary disabled:opacity-50"
           />
           <button
             type="button"
             onClick={addDomain}
             disabled={!loaded || !domainInput.trim()}
-            className="px-4 py-2 rounded-lg bg-indigo-600 text-white text-sm font-medium hover:bg-indigo-700 disabled:opacity-50 transition"
+            className="px-4 py-2 rounded-lg bg-primary text-white text-sm font-medium hover:brightness-110 disabled:opacity-50 transition"
           >
             Add
           </button>
@@ -1173,7 +1173,7 @@ function ApiKeysPanel() {
             key={p}
             className={`flex items-center gap-2 px-4 py-2 rounded-lg border cursor-pointer text-sm font-medium transition ${
               provider === p
-                ? "border-indigo-500 bg-indigo-50 text-indigo-700"
+                ? "border-primary bg-primary/10 text-primary"
                 : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
             }`}
           >
@@ -1183,7 +1183,7 @@ function ApiKeysPanel() {
               value={p}
               checked={provider === p}
               onChange={() => setProvider(p)}
-              className="accent-indigo-600"
+              className="accent-sky-500"
             />
             {p === "openai" ? "OpenAI" : "Anthropic"}
           </label>
@@ -1225,7 +1225,7 @@ function ApiKeysPanel() {
           type="button"
           onClick={handleSave}
           disabled={!loaded}
-          className="px-4 py-2 rounded-lg bg-indigo-600 text-white text-sm font-medium hover:bg-indigo-700 disabled:opacity-50 transition"
+          className="px-4 py-2 rounded-lg bg-primary text-white text-sm font-medium hover:brightness-110 disabled:opacity-50 transition"
         >
           Save keys
         </button>
@@ -1270,7 +1270,7 @@ function KeyField({
           href={helpHref}
           target="_blank"
           rel="noopener noreferrer"
-          className="text-xs text-indigo-600 hover:underline"
+          className="text-xs text-primary hover:underline"
         >
           Get a key →
         </a>
@@ -1284,7 +1284,7 @@ function KeyField({
             placeholder={placeholder}
             autoComplete="off"
             spellCheck={false}
-            className="w-full px-3 py-2 pr-20 rounded-lg border border-slate-200 bg-white text-sm font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
+            className="w-full px-3 py-2 pr-20 rounded-lg border border-slate-200 bg-white text-sm font-mono focus:outline-none focus:ring-2 focus:ring-primary focus:border-primary"
           />
           <button
             type="button"
@@ -1497,7 +1497,7 @@ function VaultEditorPanel() {
                 onClick={() => setActiveTab(tab)}
                 className={`px-4 py-2 text-sm font-medium -mb-px border-b-2 transition ${
                   activeTab === tab
-                    ? "border-indigo-600 text-indigo-700"
+                    ? "border-primary text-primary"
                     : "border-transparent text-slate-500 hover:text-slate-700"
                 }`}
               >
@@ -1533,7 +1533,7 @@ function VaultEditorPanel() {
                       onChange={(e) =>
                         updateField(activeTab, fieldStr, e.target.value)
                       }
-                      className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
+                      className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-white text-sm focus:outline-none focus:ring-2 focus:ring-primary focus:border-primary"
                     />
                   </div>
                   <div className="col-span-1 flex justify-end">
@@ -1574,7 +1574,7 @@ function VaultEditorPanel() {
             }}
             spellCheck={false}
             rows={20}
-            className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-slate-50 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-slate-50 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-primary"
           />
           {rawError && (
             <div className="text-sm text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
@@ -1612,7 +1612,7 @@ function VaultEditorPanel() {
             type="button"
             onClick={handleSave}
             disabled={!loaded}
-            className="px-4 py-2 rounded-lg bg-indigo-600 text-white text-sm font-medium hover:bg-indigo-700 disabled:opacity-50 transition"
+            className="px-4 py-2 rounded-lg bg-primary text-white text-sm font-medium hover:brightness-110 disabled:opacity-50 transition"
           >
             Save vault
           </button>

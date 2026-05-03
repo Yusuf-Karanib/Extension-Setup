@@ -66,160 +66,147 @@
   --radius-xl: calc(var(--radius) + 4px);
 }
 
-/* LIGHT MODE */
-:root {
-  --button-outline: rgba(0,0,0, .10);
-  --badge-outline: rgba(0,0,0, .05);
+/* ============================================================
+   THEME — dark by default. We expose the same tokens under
+   :root and .dark so any component that scopes via .dark still
+   resolves correctly, but no entry point needs to add the class
+   for the SaaS aesthetic to render.
 
-  --opaque-button-border-intensity: -8;
+   Accent: neon electric blue (cyan-leaning) tuned to feel
+   premium against deep navy backgrounds. All shadows/glows
+   reference --primary so palette-tweaks cascade.
+   ============================================================ */
 
-  --elevate-1: rgba(0,0,0, .03);
-  --elevate-2: rgba(0,0,0, .08);
+:root,
+.dark {
+  --button-outline: rgba(255, 255, 255, 0.1);
+  --badge-outline: rgba(255, 255, 255, 0.05);
 
-  --background: 0 0% 100%;
-  --foreground: 224 71% 4%;
-  --border: 220 13% 91%;
+  --opaque-button-border-intensity: 9;
 
-  --card: 0 0% 100%;
-  --card-foreground: 224 71% 4%;
-  --card-border: 220 13% 91%;
+  --elevate-1: rgba(255, 255, 255, 0.04);
+  --elevate-2: rgba(255, 255, 255, 0.09);
 
-  --sidebar: 0 0% 98%;
-  --sidebar-foreground: 224 71% 4%;
-  --sidebar-border: 220 13% 91%;
-  --sidebar-primary: 239 84% 67%;
-  --sidebar-primary-foreground: 0 0% 100%;
-  --sidebar-accent: 220 13% 95%;
-  --sidebar-accent-foreground: 224 71% 4%;
-  --sidebar-ring: 239 84% 67%;
+  /* Deep navy-black base — slightly bluer than zinc to read as
+     "tech / SaaS" rather than "developer console". */
+  --background: 222 47% 5%;
+  --foreground: 210 30% 96%;
+  --border: 217 33% 17%;
 
-  --popover: 0 0% 100%;
-  --popover-foreground: 224 71% 4%;
-  --popover-border: 220 13% 91%;
+  --card: 222 47% 8%;
+  --card-foreground: 210 30% 96%;
+  --card-border: 217 33% 17%;
 
-  --primary: 239 84% 67%;
-  --primary-foreground: 0 0% 100%;
+  --sidebar: 222 47% 6%;
+  --sidebar-foreground: 210 30% 96%;
+  --sidebar-border: 217 33% 17%;
+  --sidebar-primary: 198 100% 55%;
+  --sidebar-primary-foreground: 222 47% 5%;
+  --sidebar-accent: 217 33% 17%;
+  --sidebar-accent-foreground: 210 30% 96%;
+  --sidebar-ring: 198 100% 55%;
 
-  --secondary: 220 13% 95%;
-  --secondary-foreground: 224 71% 4%;
+  --popover: 222 47% 8%;
+  --popover-foreground: 210 30% 96%;
+  --popover-border: 217 33% 17%;
 
-  --muted: 220 13% 95%;
-  --muted-foreground: 220 9% 46%;
+  /* Neon electric blue. 198/100/55 reads as bright cyan-blue
+     against navy and stays legible on white text overlays. */
+  --primary: 198 100% 55%;
+  --primary-foreground: 222 47% 5%;
 
-  --accent: 220 13% 95%;
-  --accent-foreground: 224 71% 4%;
+  --secondary: 217 33% 14%;
+  --secondary-foreground: 210 30% 96%;
 
-  --destructive: 0 84% 60%;
+  --muted: 217 33% 14%;
+  --muted-foreground: 215 20% 70%;
+
+  --accent: 198 100% 55%;
+  --accent-foreground: 222 47% 5%;
+
+  --destructive: 0 72% 55%;
   --destructive-foreground: 0 0% 100%;
 
-  --input: 220 13% 91%;
-  --ring: 239 84% 67%;
+  --input: 217 33% 17%;
+  --ring: 198 100% 55%;
 
-  --chart-1: 239 84% 67%;
-  --chart-2: 160 84% 39%;
-  --chart-3: 30 80% 55%;
-  --chart-4: 280 65% 60%;
-  --chart-5: 340 75% 55%;
+  --chart-1: 198 100% 55%;
+  --chart-2: 160 84% 50%;
+  --chart-3: 30 90% 60%;
+  --chart-4: 270 80% 65%;
+  --chart-5: 340 80% 60%;
 
-  --app-font-sans: 'Inter', sans-serif;
+  --app-font-sans:
+    "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --app-font-serif: Georgia, serif;
-  --app-font-mono: Menlo, monospace;
-  --radius: .5rem;
-  --shadow-2xs: 0px 1px 2px 0px rgba(0,0,0,.05);
-  --shadow-xs: 0px 1px 2px 0px rgba(0,0,0,.05);
-  --shadow-sm: 0px 1px 2px 0px rgba(0,0,0,.05), 0px 1px 3px -1px rgba(0,0,0,.05);
-  --shadow: 0px 1px 3px 0px rgba(0,0,0,.1), 0px 1px 2px -1px rgba(0,0,0,.1);
-  --shadow-md: 0px 4px 6px -1px rgba(0,0,0,.1), 0px 2px 4px -2px rgba(0,0,0,.1);
-  --shadow-lg: 0px 10px 15px -3px rgba(0,0,0,.1), 0px 4px 6px -4px rgba(0,0,0,.1);
-  --shadow-xl: 0px 20px 25px -5px rgba(0,0,0,.1), 0px 8px 10px -6px rgba(0,0,0,.1);
-  --shadow-2xl: 0px 25px 50px -12px rgba(0,0,0,.25);
+  --app-font-mono: "JetBrains Mono", Menlo, monospace;
+  --radius: 0.625rem;
+
+  --shadow-2xs: 0px 1px 2px 0px rgba(0, 0, 0, 0.3);
+  --shadow-xs: 0px 1px 2px 0px rgba(0, 0, 0, 0.3);
+  --shadow-sm:
+    0px 1px 2px 0px rgba(0, 0, 0, 0.3), 0px 1px 3px -1px rgba(0, 0, 0, 0.3);
+  --shadow:
+    0px 1px 3px 0px rgba(0, 0, 0, 0.4), 0px 1px 2px -1px rgba(0, 0, 0, 0.4);
+  --shadow-md:
+    0px 4px 6px -1px rgba(0, 0, 0, 0.4), 0px 2px 4px -2px rgba(0, 0, 0, 0.4);
+  --shadow-lg:
+    0px 10px 15px -3px rgba(0, 0, 0, 0.4), 0px 4px 6px -4px rgba(0, 0, 0, 0.4);
+  --shadow-xl:
+    0px 20px 25px -5px rgba(0, 0, 0, 0.5), 0px 8px 10px -6px rgba(0, 0, 0, 0.5);
+  --shadow-2xl: 0px 25px 50px -12px rgba(0, 0, 0, 0.6);
+
+  /* Neon glow tokens — used by .uv-glow* utilities below. */
+  --glow-primary: 0 0 0 1px hsl(var(--primary) / 0.35),
+    0 8px 24px -8px hsl(var(--primary) / 0.45);
+  --glow-primary-strong: 0 0 0 1px hsl(var(--primary) / 0.55),
+    0 12px 36px -8px hsl(var(--primary) / 0.65),
+    0 0 24px -4px hsl(var(--primary) / 0.55);
+
   --tracking-normal: 0em;
   --spacing: 0.25rem;
 
   --sidebar-primary-border: hsl(var(--sidebar-primary));
-  --sidebar-primary-border: hsl(from hsl(var(--sidebar-primary)) h s calc(l + var(--opaque-button-border-intensity)) / alpha);
+  --sidebar-primary-border: hsl(
+    from hsl(var(--sidebar-primary)) h s calc(l + var(--opaque-button-border-intensity)) /
+      alpha
+  );
 
   --sidebar-accent-border: hsl(var(--sidebar-accent));
-  --sidebar-accent-border: hsl(from hsl(var(--sidebar-accent)) h s calc(l + var(--opaque-button-border-intensity)) / alpha);
+  --sidebar-accent-border: hsl(
+    from hsl(var(--sidebar-accent)) h s calc(l + var(--opaque-button-border-intensity)) /
+      alpha
+  );
 
   --primary-border: hsl(var(--primary));
-  --primary-border: hsl(from hsl(var(--primary)) h s calc(l + var(--opaque-button-border-intensity)) / alpha);
+  --primary-border: hsl(
+    from hsl(var(--primary)) h s calc(l + var(--opaque-button-border-intensity)) /
+      alpha
+  );
 
   --secondary-border: hsl(var(--secondary));
-  --secondary-border: hsl(from hsl(var(--secondary)) h s calc(l + var(--opaque-button-border-intensity)) / alpha);
+  --secondary-border: hsl(
+    from hsl(var(--secondary)) h s calc(l + var(--opaque-button-border-intensity)) /
+      alpha
+  );
 
   --muted-border: hsl(var(--muted));
-  --muted-border: hsl(from hsl(var(--muted)) h s calc(l + var(--opaque-button-border-intensity)) / alpha);
+  --muted-border: hsl(
+    from hsl(var(--muted)) h s calc(l + var(--opaque-button-border-intensity)) /
+      alpha
+  );
 
   --accent-border: hsl(var(--accent));
-  --accent-border: hsl(from hsl(var(--accent)) h s calc(l + var(--opaque-button-border-intensity)) / alpha);
+  --accent-border: hsl(
+    from hsl(var(--accent)) h s calc(l + var(--opaque-button-border-intensity)) /
+      alpha
+  );
 
   --destructive-border: hsl(var(--destructive));
-  --destructive-border: hsl(from hsl(var(--destructive)) h s calc(l + var(--opaque-button-border-intensity)) / alpha);
-}
-
-.dark {
-  --button-outline: rgba(255,255,255, .10);
-  --badge-outline: rgba(255,255,255, .05);
-
-  --opaque-button-border-intensity: 9;
-
-  --elevate-1: rgba(255,255,255, .04);
-  --elevate-2: rgba(255,255,255, .09);
-
-  --background: 224 71% 4%;
-  --foreground: 210 20% 98%;
-  --border: 215 28% 17%;
-
-  --card: 224 71% 7%;
-  --card-foreground: 210 20% 98%;
-  --card-border: 215 28% 17%;
-
-  --sidebar: 224 71% 5%;
-  --sidebar-foreground: 210 20% 98%;
-  --sidebar-border: 215 28% 17%;
-  --sidebar-primary: 239 84% 67%;
-  --sidebar-primary-foreground: 0 0% 100%;
-  --sidebar-accent: 215 28% 17%;
-  --sidebar-accent-foreground: 210 20% 98%;
-  --sidebar-ring: 239 84% 67%;
-
-  --popover: 224 71% 7%;
-  --popover-foreground: 210 20% 98%;
-  --popover-border: 215 28% 17%;
-
-  --primary: 239 84% 67%;
-  --primary-foreground: 0 0% 100%;
-
-  --secondary: 215 28% 17%;
-  --secondary-foreground: 210 20% 98%;
-
-  --muted: 215 28% 17%;
-  --muted-foreground: 217 11% 65%;
-
-  --accent: 215 28% 17%;
-  --accent-foreground: 210 20% 98%;
-
-  --destructive: 0 63% 31%;
-  --destructive-foreground: 210 20% 98%;
-
-  --input: 215 28% 17%;
-  --ring: 239 84% 67%;
-
-  --chart-1: 239 84% 67%;
-  --chart-2: 160 84% 39%;
-  --chart-3: 30 80% 55%;
-  --chart-4: 280 65% 60%;
-  --chart-5: 340 75% 55%;
-
-  --shadow-2xs: 0px 1px 2px 0px rgba(0,0,0,.3);
-  --shadow-xs: 0px 1px 2px 0px rgba(0,0,0,.3);
-  --shadow-sm: 0px 1px 2px 0px rgba(0,0,0,.3), 0px 1px 3px -1px rgba(0,0,0,.3);
-  --shadow: 0px 1px 3px 0px rgba(0,0,0,.4), 0px 1px 2px -1px rgba(0,0,0,.4);
-  --shadow-md: 0px 4px 6px -1px rgba(0,0,0,.4), 0px 2px 4px -2px rgba(0,0,0,.4);
-  --shadow-lg: 0px 10px 15px -3px rgba(0,0,0,.4), 0px 4px 6px -4px rgba(0,0,0,.4);
-  --shadow-xl: 0px 20px 25px -5px rgba(0,0,0,.4), 0px 8px 10px -6px rgba(0,0,0,.4);
-  --shadow-2xl: 0px 25px 50px -12px rgba(0,0,0,.5);
+  --destructive-border: hsl(
+    from hsl(var(--destructive)) h s calc(l + var(--opaque-button-border-intensity)) /
+      alpha
+  );
 }
 
 @layer base {
@@ -227,8 +214,68 @@
     @apply border-border;
   }
 
+  html {
+    color-scheme: dark;
+  }
+
   body {
-    @apply font-sans antialiased bg-background text-foreground;
+    @apply font-sans antialiased text-foreground;
+    background: radial-gradient(
+        1200px circle at 0% 0%,
+        hsl(198 100% 55% / 0.06),
+        transparent 40%
+      ),
+      radial-gradient(
+        1000px circle at 100% 0%,
+        hsl(270 80% 65% / 0.05),
+        transparent 40%
+      ),
+      hsl(var(--background));
+    background-attachment: fixed;
+  }
+
+  /* Smooth transitions on every interactive surface. Components
+     can opt out with `transition-none`. The blanket cost is small
+     and what makes the UI feel like a paid SaaS tool. */
+  button,
+  a,
+  [role="button"],
+  input,
+  textarea,
+  select,
+  [data-slot="trigger"] {
+    transition:
+      background-color 160ms ease,
+      border-color 160ms ease,
+      color 160ms ease,
+      box-shadow 200ms ease,
+      transform 120ms ease,
+      opacity 160ms ease;
+  }
+
+  button:not(:disabled):active,
+  [role="button"]:not([aria-disabled="true"]):active {
+    transform: translateY(0.5px) scale(0.995);
+  }
+
+  /* Premium scrollbars in WebKit. */
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: hsl(var(--border));
+    border-radius: 8px;
+    border: 2px solid transparent;
+    background-clip: padding-box;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: hsl(var(--muted-foreground) / 0.4);
+    background-clip: padding-box;
+    border: 2px solid transparent;
   }
 }
 
@@ -243,8 +290,10 @@
     pointer-events: none;
   }
 
-  .no-default-hover-elevate {}
-  .no-default-active-elevate {}
+  .no-default-hover-elevate {
+  }
+  .no-default-active-elevate {
+  }
 
   .toggle-elevate::before,
   .toggle-elevate-2::before {
@@ -300,5 +349,327 @@
   .border.active-elevate-2:not(.no-active-interaction-elevate)::after,
   .border.hover-elevate:not(.no-hover-interaction-elevate)::after {
     inset: -1px;
+  }
+
+  /* === Neon SaaS utility classes ============================
+     Used directly in JSX to opt into the premium look without
+     hand-rolling tailwind chains everywhere. Fully composable. */
+
+  .uv-glow {
+    box-shadow: var(--glow-primary);
+  }
+  .uv-glow-strong {
+    box-shadow: var(--glow-primary-strong);
+  }
+  .uv-glow-hover:hover {
+    box-shadow: var(--glow-primary-strong);
+  }
+
+  .uv-text-gradient {
+    background: linear-gradient(
+      135deg,
+      hsl(198 100% 65%),
+      hsl(220 95% 70%),
+      hsl(270 90% 75%)
+    );
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+    color: transparent;
+  }
+
+  .uv-bg-gradient {
+    background: linear-gradient(
+      135deg,
+      hsl(198 100% 55%) 0%,
+      hsl(220 95% 60%) 50%,
+      hsl(270 90% 65%) 100%
+    );
+  }
+
+  .uv-bg-gradient-soft {
+    background: linear-gradient(
+      135deg,
+      hsl(198 100% 55% / 0.18) 0%,
+      hsl(270 90% 65% / 0.12) 100%
+    );
+  }
+
+  /* === AI loader ============================================
+     CSS-only spinner + shimmer used during AI generation. */
+  .uv-spinner {
+    width: 14px;
+    height: 14px;
+    border: 2px solid hsl(var(--primary) / 0.25);
+    border-top-color: hsl(var(--primary));
+    border-radius: 50%;
+    display: inline-block;
+    animation: uv-spin 0.7s linear infinite;
+  }
+  .uv-spinner-lg {
+    width: 22px;
+    height: 22px;
+    border-width: 2.5px;
+  }
+  .uv-spinner-on-primary {
+    border-color: rgba(255, 255, 255, 0.35);
+    border-top-color: #fff;
+  }
+
+  @keyframes uv-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  .uv-shimmer {
+    position: relative;
+    overflow: hidden;
+    background: linear-gradient(
+      90deg,
+      hsl(var(--muted)) 0%,
+      hsl(var(--muted) / 0.6) 50%,
+      hsl(var(--muted)) 100%
+    );
+    background-size: 200% 100%;
+    animation: uv-shimmer 1.4s linear infinite;
+  }
+  @keyframes uv-shimmer {
+    0% {
+      background-position: 200% 0;
+    }
+    100% {
+      background-position: -200% 0;
+    }
+  }
+
+  .uv-pulse-glow {
+    animation: uv-pulse-glow 1.6s ease-in-out infinite;
+  }
+  @keyframes uv-pulse-glow {
+    0%,
+    100% {
+      box-shadow: 0 0 0 0 hsl(var(--primary) / 0.55);
+    }
+    50% {
+      box-shadow: 0 0 0 6px hsl(var(--primary) / 0);
+    }
+  }
+
+  /* === Toast =================================================
+     The toast host element is mounted by `lib/toast.ts` and
+     positioned at the bottom-right of every entry point. */
+
+  .uv-toast-host {
+    position: fixed;
+    right: 16px;
+    bottom: 16px;
+    z-index: 2147483646;
+    display: flex;
+    flex-direction: column-reverse;
+    gap: 8px;
+    pointer-events: none;
+  }
+  .uv-toast {
+    pointer-events: auto;
+    min-width: 240px;
+    max-width: 360px;
+    padding: 10px 12px 10px 12px;
+    border-radius: 10px;
+    background: linear-gradient(
+      180deg,
+      hsl(var(--card)) 0%,
+      hsl(222 47% 10%) 100%
+    );
+    border: 1px solid hsl(var(--border));
+    color: hsl(var(--foreground));
+    font-family: var(--app-font-sans);
+    font-size: 13px;
+    line-height: 1.4;
+    box-shadow:
+      0 10px 30px -8px rgba(0, 0, 0, 0.6),
+      0 0 0 1px hsl(var(--primary) / 0.1),
+      0 12px 28px -10px hsl(var(--primary) / 0.35);
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    animation: uv-toast-in 220ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  .uv-toast.uv-toast-leave {
+    animation: uv-toast-out 180ms ease forwards;
+  }
+  .uv-toast-icon {
+    width: 18px;
+    height: 18px;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 6px;
+    background: hsl(var(--primary) / 0.15);
+    color: hsl(var(--primary));
+    margin-top: 1px;
+  }
+  .uv-toast-icon.uv-toast-icon-error {
+    background: hsl(var(--destructive) / 0.18);
+    color: hsl(var(--destructive));
+  }
+  .uv-toast-icon.uv-toast-icon-success {
+    background: hsl(160 84% 45% / 0.18);
+    color: hsl(160 84% 55%);
+  }
+  .uv-toast-body {
+    flex: 1;
+    min-width: 0;
+  }
+  .uv-toast-title {
+    font-weight: 600;
+    color: hsl(var(--foreground));
+  }
+  .uv-toast-desc {
+    margin-top: 2px;
+    color: hsl(var(--muted-foreground));
+    font-size: 12px;
+  }
+  .uv-toast-close {
+    all: unset;
+    cursor: pointer;
+    color: hsl(var(--muted-foreground));
+    width: 20px;
+    height: 20px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 6px;
+    flex-shrink: 0;
+  }
+  .uv-toast-close:hover {
+    background: hsl(var(--muted));
+    color: hsl(var(--foreground));
+  }
+
+  @keyframes uv-toast-in {
+    from {
+      opacity: 0;
+      transform: translateY(8px) scale(0.98);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+  }
+  @keyframes uv-toast-out {
+    to {
+      opacity: 0;
+      transform: translateY(8px) scale(0.98);
+    }
+  }
+
+  /* === Hardcoded-color overrides ============================
+     Many existing components use raw tailwind colors like
+     `bg-white`, `bg-gray-50`, `text-gray-800`, `border-gray-200`,
+     and `bg-rose-50` for warnings. Re-mapping those to our dark
+     palette here lets us flip the entire UI to dark without
+     touching every JSX file. Tailwind utility classes have low
+     specificity, so a flat selector is enough.
+
+     Surgical: only the most common tokens. Anything not listed
+     keeps its original color (intentional brand colors like
+     `from-cyan-400` still work). */
+
+  .bg-white {
+    background-color: hsl(var(--card)) !important;
+  }
+  .bg-gray-50,
+  .bg-slate-50,
+  .bg-zinc-50,
+  .bg-neutral-50,
+  .bg-stone-50 {
+    background-color: hsl(var(--muted) / 0.5) !important;
+  }
+  .bg-gray-100,
+  .bg-slate-100,
+  .bg-zinc-100,
+  .bg-neutral-100 {
+    background-color: hsl(var(--muted) / 0.7) !important;
+  }
+  .bg-gray-200,
+  .bg-slate-200,
+  .bg-zinc-200 {
+    background-color: hsl(var(--muted)) !important;
+  }
+
+  .text-gray-900,
+  .text-slate-900,
+  .text-zinc-900,
+  .text-neutral-900,
+  .text-gray-800,
+  .text-slate-800,
+  .text-zinc-800 {
+    color: hsl(var(--foreground)) !important;
+  }
+  .text-gray-700,
+  .text-slate-700,
+  .text-zinc-700,
+  .text-gray-600,
+  .text-slate-600,
+  .text-zinc-600,
+  .text-gray-500,
+  .text-slate-500,
+  .text-zinc-500 {
+    color: hsl(var(--muted-foreground)) !important;
+  }
+  .text-gray-400,
+  .text-slate-400,
+  .text-zinc-400 {
+    color: hsl(var(--muted-foreground) / 0.75) !important;
+  }
+
+  .border-gray-100,
+  .border-slate-100,
+  .border-zinc-100,
+  .border-gray-200,
+  .border-slate-200,
+  .border-zinc-200,
+  .border-gray-300,
+  .border-slate-300,
+  .border-zinc-300 {
+    border-color: hsl(var(--border)) !important;
+  }
+
+  /* Status banners stay readable on the new dark surface but
+     keep their color identity (amber/rose stay warning/error). */
+  .bg-amber-50 {
+    background-color: hsl(45 90% 55% / 0.12) !important;
+  }
+  .border-amber-200 {
+    border-color: hsl(45 90% 55% / 0.35) !important;
+  }
+  .text-amber-900,
+  .text-amber-800 {
+    color: hsl(45 95% 75%) !important;
+  }
+  .bg-rose-50 {
+    background-color: hsl(0 75% 55% / 0.12) !important;
+  }
+  .border-rose-200 {
+    border-color: hsl(0 75% 55% / 0.35) !important;
+  }
+  .text-rose-700 {
+    color: hsl(0 85% 75%) !important;
+  }
+  .bg-emerald-50,
+  .bg-green-50 {
+    background-color: hsl(160 84% 45% / 0.12) !important;
+  }
+  .border-emerald-200,
+  .border-green-200 {
+    border-color: hsl(160 84% 45% / 0.35) !important;
+  }
+  .text-emerald-700,
+  .text-emerald-800,
+  .text-green-700,
+  .text-green-800 {
+    color: hsl(160 84% 70%) !important;
   }
 }
