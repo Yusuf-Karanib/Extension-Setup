@@ -1086,6 +1086,175 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   return true;
 });
 
+// --- Post-submission confirmation update -----------------------------------
+// After an application row has been inserted, the content script may later
+// land on the ATS's "Thank You" / "Application Received" page and scrape
+// a Confirmation Number / Application ID. We PATCH the existing row so
+// the tracker shows the official receipt of the submission.
+//
+// Confirmation # is appended to `notes` (rather than a new column) so the
+// feature works against the existing `applications` schema with no
+// migration required. Format prepended for visibility:
+//   "Confirmation: ABC-12345\n\n<existing notes>"
+
+interface RecordApplicationConfirmationRequest {
+  type: "RECORD_APPLICATION_CONFIRMATION";
+  applicationId: string;
+  confirmationNumber: string | null;
+  successUrl: string;
+}
+
+interface RecordApplicationConfirmationResponse {
+  ok: boolean;
+  error?: string;
+  skipped?: "no-supabase-config" | "no-row" | "invalid-payload";
+}
+
+async function recordApplicationConfirmation(
+  req: RecordApplicationConfirmationRequest,
+): Promise<RecordApplicationConfirmationResponse> {
+  if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
+    return { ok: false, skipped: "no-supabase-config" };
+  }
+  // Defense-in-depth — basic shape validation. The id MUST look like
+  // a UUID we generated, not arbitrary text from a hostile content
+  // script that learned the message type.
+  if (
+    typeof req.applicationId !== "string" ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      req.applicationId,
+    )
+  ) {
+    return { ok: false, skipped: "invalid-payload" };
+  }
+  // Confirmation number is user-visible page text — cap length and
+  // strip control characters so an adversarial page can't smuggle a
+  // huge or binary blob into our tracker.
+  const safeConfirmation =
+    typeof req.confirmationNumber === "string"
+      ? req.confirmationNumber.replace(/[\x00-\x1f\x7f]/g, "").slice(0, 64)
+      : null;
+
+  const token = await getSupabaseAuthToken();
+  const idQuery = `id=eq.${encodeURIComponent(req.applicationId)}`;
+
+  // Read the existing notes so we can prepend the confirmation
+  // line without clobbering anything the user (or the original
+  // insert) already stored there. We MUST treat any non-2xx GET
+  // (transient RLS / network blip / 5xx) as a hard abort — falling
+  // through to PATCH with `existingNotes = null` would silently
+  // wipe whatever was already in that column.
+  let existingNotes: string | null = null;
+  try {
+    const getRes = await fetch(
+      `${SUPABASE_URL}/rest/v1/applications?${idQuery}&select=notes&limit=1`,
+      {
+        method: "GET",
+        headers: {
+          apikey: SUPABASE_ANON_KEY,
+          Authorization: `Bearer ${token}`,
+          Accept: "application/json",
+        },
+      },
+    );
+    if (!getRes.ok) {
+      const text = await getRes.text().catch(() => "");
+      return {
+        ok: false,
+        error: `Supabase pre-read failed (${getRes.status}): ${text.slice(
+          0,
+          240,
+        )}`,
+      };
+    }
+    const rows = (await getRes.json().catch(() => [])) as {
+      notes?: string | null;
+    }[];
+    if (rows.length === 0) {
+      // The row may have been deleted between insert and patch
+      // (rare, but possible if the user wiped their tracker
+      // mid-flow). Don't error — just skip.
+      return { ok: false, skipped: "no-row" };
+    }
+    existingNotes = rows[0]?.notes ?? null;
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        "Supabase pre-read errored: " +
+        (err instanceof Error ? err.message : String(err)),
+    };
+  }
+
+  // Build the new notes string. If we couldn't scrape a confirmation
+  // (success page detected but no ID found) we still want to record
+  // the success URL as evidence of the official receipt. Sanitize
+  // the URL the same way we sanitize the confirmation # — page text
+  // is not trusted, even when it claims to be `location.href`.
+  const header = safeConfirmation
+    ? `Confirmation: ${safeConfirmation}`
+    : `Submission confirmed`;
+  const safeUrl = req.successUrl
+    .replace(/[\x00-\x1f\x7f]/g, "")
+    .slice(0, 500);
+  const stamp = `${header}\nSuccess page: ${safeUrl}`;
+  const nextNotes = existingNotes ? `${stamp}\n\n${existingNotes}` : stamp;
+  // Hard cap to fit any reasonable text-column constraint.
+  const cappedNotes = nextNotes.slice(0, 2000);
+
+  try {
+    const res = await fetch(
+      `${SUPABASE_URL}/rest/v1/applications?${idQuery}`,
+      {
+        method: "PATCH",
+        headers: {
+          apikey: SUPABASE_ANON_KEY,
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+          Prefer: "return=minimal",
+        },
+        body: JSON.stringify({ notes: cappedNotes }),
+      },
+    );
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      return {
+        ok: false,
+        error: `Supabase patch failed (${res.status}): ${text.slice(0, 240)}`,
+      };
+    }
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (
+    !message ||
+    (message as { type?: string }).type !== "RECORD_APPLICATION_CONFIRMATION"
+  ) {
+    return false;
+  }
+  const req = message as RecordApplicationConfirmationRequest;
+  if (!req.applicationId || !req.successUrl) {
+    sendResponse({ ok: false, error: "Invalid confirmation payload" });
+    return false;
+  }
+  recordApplicationConfirmation(req)
+    .then(sendResponse)
+    .catch((err) => {
+      sendResponse({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+  return true;
+});
+
 // --- Failed-mapping telemetry (-> Supabase `failed_mappings`) --------------
 // Content scripts call us when a form had < 50% of its inputs successfully
 // mapped, so we can grow the mapping dictionary for unsupported portals.
