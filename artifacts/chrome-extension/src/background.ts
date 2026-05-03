@@ -345,6 +345,53 @@ async function aiExtractOnce(
   }
 }
 
+// --- Keyboard shortcut: Ctrl+Enter (Cmd+Enter on Mac) ---------------------
+// Registered via the manifest "commands" key. Forwards to the active tab's
+// content script which then runs the same DOM mapping + auto-fill sweep that
+// hovering and clicking the per-field button would, but for every matched
+// input on the page at once. No popup needed.
+if (typeof chrome !== "undefined" && chrome.commands?.onCommand) {
+  chrome.commands.onCommand.addListener((command) => {
+    if (command !== "trigger_autofill") return;
+    chrome.tabs.query({ active: true, lastFocusedWindow: true }, (tabs) => {
+      const tab = tabs[0];
+      if (!tab?.id) return;
+      // The content script is injected into all frames; sending without a
+      // frameId broadcasts to every frame so iframe-hosted forms (Workday,
+      // Greenhouse) get filled too. Errors are swallowed because the
+      // extension is also injected into chrome:// pages where messages fail.
+      // Two-tier delivery to avoid a privacy regression: only the top frame
+      // is allowed to flip the session-wide consent flag (its origin is the
+      // one the user actually meant). Subframes get a fill-only variant so
+      // an unrelated third-party iframe on the page can't silently opt its
+      // own origin into autofill for the rest of the session.
+      try {
+        chrome.tabs.sendMessage(
+          tab.id,
+          { type: "TRIGGER_AUTOFILL", source: "shortcut", persistConsent: true },
+          { frameId: 0 },
+          () => {
+            void chrome.runtime.lastError;
+          },
+        );
+      } catch {
+        // ignore — page may not have a content script (chrome://, web store)
+      }
+      try {
+        chrome.tabs.sendMessage(
+          tab.id,
+          { type: "TRIGGER_AUTOFILL", source: "shortcut", persistConsent: false },
+          () => {
+            void chrome.runtime.lastError;
+          },
+        );
+      } catch {
+        // ignore
+      }
+    });
+  });
+}
+
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (!message || (message as { type?: string }).type !== "AI_EXTRACT") {
     return false;

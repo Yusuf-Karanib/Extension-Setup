@@ -20,6 +20,15 @@
     "page": "options.html",
     "open_in_tab": true
   },
+  "commands": {
+    "trigger_autofill": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+Y",
+        "mac": "Command+Shift+Y"
+      },
+      "description": "Universal Vault: instantly autofill the current page (rebind to Ctrl+Enter at chrome://extensions/shortcuts)"
+    }
+  },
   "content_scripts": [
     {
       "matches": ["<all_urls>"],
