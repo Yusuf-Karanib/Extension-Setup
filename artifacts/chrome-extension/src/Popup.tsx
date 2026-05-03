@@ -13,12 +13,21 @@ import {
   type VaultData,
 } from "./lib/vault";
 import {
+  loadCustomQA,
+  makeQAId,
+  saveCustomQA,
+  watchCustomQA,
+  type CustomQA,
+} from "./lib/customQA";
+import {
   computeMatch,
   type MatchResult,
   type ScrapedPage,
 } from "./lib/page-analysis";
 
-const TABS: { id: TabId; label: string; icon: ReactNode }[] = [
+type PopupTab = TabId | "qa";
+
+const TABS: { id: PopupTab; label: string; icon: ReactNode }[] = [
   {
     id: "jobs",
     label: "Jobs",
@@ -55,6 +64,15 @@ const TABS: { id: TabId; label: string; icon: ReactNode }[] = [
       </svg>
     ),
   },
+  {
+    id: "qa",
+    label: "Q&A",
+    icon: (
+      <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth={2}>
+        <path strokeLinecap="round" strokeLinejoin="round" d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z" />
+      </svg>
+    ),
+  },
 ];
 
 function openDashboard(): void {
@@ -66,7 +84,7 @@ function openDashboard(): void {
 }
 
 export default function Popup() {
-  const [activeTab, setActiveTab] = useState<TabId>("jobs");
+  const [activeTab, setActiveTab] = useState<PopupTab>("jobs");
   const [data, setData] = useState<VaultData>(DEFAULT_DATA);
   const [loaded, setLoaded] = useState(false);
   const [saveStatus, setSaveStatus] = useState<"idle" | "saving" | "saved">("idle");
@@ -146,7 +164,7 @@ export default function Popup() {
         </button>
       </header>
 
-      <nav className="grid grid-cols-4 border-b border-gray-200 bg-gray-50">
+      <nav className="grid grid-cols-5 border-b border-gray-200 bg-gray-50">
         {TABS.map((tab) => {
           const isActive = activeTab === tab.id;
           return (
@@ -170,12 +188,14 @@ export default function Popup() {
       </nav>
 
       <div className="flex-1 overflow-y-auto p-4 max-h-[440px] space-y-3">
-        <MatchScore vault={data} />
-        <DocumentParser
-          currentData={data}
-          onApply={(merged) => setData(merged)}
-          defaultHint={activeTab}
-        />
+        {activeTab !== "qa" && <MatchScore vault={data} />}
+        {activeTab !== "qa" && (
+          <DocumentParser
+            currentData={data}
+            onApply={(merged) => setData(merged)}
+            defaultHint={activeTab}
+          />
+        )}
         {activeTab === "jobs" && (
           <JobsForm data={data.jobs} onChange={(field, value) => updateField("jobs", field, value)} />
         )}
@@ -188,6 +208,7 @@ export default function Popup() {
         {activeTab === "freelance" && (
           <FreelanceForm data={data.freelance} onChange={(field, value) => updateField("freelance", field, value)} />
         )}
+        {activeTab === "qa" && <CustomQAEditor />}
       </div>
 
       <footer className="px-4 py-2 border-t border-gray-100 bg-gray-50 text-[11px] text-gray-400 text-center">
@@ -497,6 +518,150 @@ function FreelanceForm({
       <Field label="Portfolio URL" name="freelance-portfolioUrl" type="url" value={data.portfolioUrl} onChange={(v) => onChange("portfolioUrl", v)} placeholder="https://janedoe.dev" />
       <TextareaField label="Preferred Project Types" name="freelance-preferredProjects" value={data.preferredProjects} onChange={(v) => onChange("preferredProjects", v)} placeholder="SaaS MVPs, design systems, marketing sites" rows={2} />
       <Field label="Timezone" name="freelance-timezone" value={data.timezone} onChange={(v) => onChange("timezone", v)} placeholder="UTC-5 (EST)" />
+    </div>
+  );
+}
+
+function CustomQAEditor() {
+  const [pairs, setPairs] = useState<CustomQA[]>([]);
+  const [loaded, setLoaded] = useState(false);
+  const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const skipNextSave = useRef(false);
+
+  useEffect(() => {
+    loadCustomQA().then((stored) => {
+      setPairs(stored);
+      setLoaded(true);
+    });
+  }, []);
+
+  useEffect(() => {
+    return watchCustomQA((next) => {
+      skipNextSave.current = true;
+      setPairs(next);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!loaded) return;
+    if (skipNextSave.current) {
+      skipNextSave.current = false;
+      return;
+    }
+    if (saveTimer.current) clearTimeout(saveTimer.current);
+    saveTimer.current = setTimeout(() => {
+      saveCustomQA(pairs);
+    }, 400);
+    return () => {
+      if (saveTimer.current) clearTimeout(saveTimer.current);
+    };
+  }, [pairs, loaded]);
+
+  function addPair() {
+    setPairs((prev) => [
+      ...prev,
+      { id: makeQAId(), question: "", answer: "" },
+    ]);
+  }
+
+  function updatePair(
+    id: string,
+    patch: Partial<Pick<CustomQA, "question" | "answer">>,
+  ) {
+    setPairs((prev) => prev.map((p) => (p.id === id ? { ...p, ...patch } : p)));
+  }
+
+  function deletePair(id: string) {
+    setPairs((prev) => prev.filter((p) => p.id !== id));
+  }
+
+  return (
+    <div className="space-y-3">
+      <div className="rounded-md bg-indigo-50 border border-indigo-100 p-3">
+        <p className="text-[12px] text-indigo-900 font-semibold leading-snug">
+          Custom answers for free-form questions
+        </p>
+        <p className="text-[11px] text-indigo-700/80 leading-snug mt-0.5">
+          When a form asks something not in your vault, we fuzzy-match the
+          label against these saved questions and auto-fill your answer.
+        </p>
+      </div>
+
+      {loaded && pairs.length === 0 && (
+        <div className="text-center text-xs text-gray-400 py-6 border-2 border-dashed border-gray-200 rounded-md">
+          No custom questions yet. Add one to get started.
+        </div>
+      )}
+
+      <div className="space-y-2">
+        {pairs.map((pair, idx) => (
+          <div
+            key={pair.id}
+            className="rounded-md border border-gray-200 bg-white p-3 space-y-2"
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-medium text-gray-500 uppercase tracking-wide">
+                #{idx + 1}
+              </span>
+              <button
+                onClick={() => deletePair(pair.id)}
+                className="text-[11px] text-rose-500 hover:text-rose-700 font-medium"
+                aria-label="Delete question"
+                type="button"
+              >
+                Delete
+              </button>
+            </div>
+            <div>
+              <label
+                htmlFor={`qa-q-${pair.id}`}
+                className="block text-[11px] font-medium text-gray-600 mb-1"
+              >
+                Question
+              </label>
+              <input
+                id={`qa-q-${pair.id}`}
+                type="text"
+                value={pair.question}
+                onChange={(e) =>
+                  updatePair(pair.id, { question: e.target.value })
+                }
+                placeholder="e.g. Are you willing to relocate?"
+                className="w-full rounded-md border border-gray-200 bg-white px-3 py-2 text-xs placeholder:text-gray-300 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor={`qa-a-${pair.id}`}
+                className="block text-[11px] font-medium text-gray-600 mb-1"
+              >
+                Answer
+              </label>
+              <textarea
+                id={`qa-a-${pair.id}`}
+                value={pair.answer}
+                onChange={(e) =>
+                  updatePair(pair.id, { answer: e.target.value })
+                }
+                placeholder="e.g. Yes, to London or Dubai."
+                rows={2}
+                className="w-full rounded-md border border-gray-200 bg-white px-3 py-2 text-xs placeholder:text-gray-300 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent resize-none"
+              />
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <button
+        onClick={addPair}
+        type="button"
+        className="w-full inline-flex items-center justify-center gap-1.5 rounded-md border border-dashed border-indigo-300 bg-indigo-50/40 hover:bg-indigo-50 text-indigo-700 text-xs font-medium py-2 transition-colors"
+      >
+        <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth={2.5}>
+          <path strokeLinecap="round" strokeLinejoin="round" d="M12 4v16m8-8H4" />
+        </svg>
+        Add question
+      </button>
     </div>
   );
 }

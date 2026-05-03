@@ -13,6 +13,12 @@ import {
   extractVcStages,
   extractYearsRequired,
 } from "@/lib/page-analysis";
+import {
+  findBestQAMatch,
+  loadCustomQA,
+  watchCustomQA,
+  type CustomQA,
+} from "@/lib/customQA";
 
 (() => {
   const W = window as unknown as { __uvContentLoaded?: boolean };
@@ -823,7 +829,10 @@ import {
     if (!isFillableInput(el)) return;
     if (el.hasAttribute(PROCESSED_ATTR)) return;
 
+    // Open-ended textareas: user-authored Q&A beats AI generation when the
+    // saved question matches; otherwise fall back to the AI-button flow.
     if (el instanceof HTMLTextAreaElement && isOpenEndedTextarea(el)) {
+      if (tryFillFromCustomQA(el)) return;
       el.setAttribute(PROCESSED_ATTR, "ai");
       el.setAttribute("data-uv-ai", "true");
       el.addEventListener("focus", () => showAiButton(el));
@@ -834,22 +843,29 @@ import {
     }
 
     const match = matchInputToField(el);
-    if (!match) return;
+    if (match) {
+      const value = getValueForMatch(match);
+      if (!value) {
+        el.setAttribute(PROCESSED_ATTR, "no-value");
+        return;
+      }
 
-    const value = getValueForMatch(match);
-    if (!value) {
-      el.setAttribute(PROCESSED_ATTR, "no-value");
+      el.setAttribute(PROCESSED_ATTR, "matched");
+      el.setAttribute("data-uv-category", match.category);
+      el.setAttribute("data-uv-field", match.field);
+
+      el.addEventListener("focus", () => showButton(el, match, value));
+      el.addEventListener("mouseenter", () => showButton(el, match, value));
+      el.addEventListener("blur", () => scheduleHide());
+      el.addEventListener("mouseleave", () => scheduleHide());
       return;
     }
 
-    el.setAttribute(PROCESSED_ATTR, "matched");
-    el.setAttribute("data-uv-category", match.category);
-    el.setAttribute("data-uv-field", match.field);
-
-    el.addEventListener("focus", () => showButton(el, match, value));
-    el.addEventListener("mouseenter", () => showButton(el, match, value));
-    el.addEventListener("blur", () => scheduleHide());
-    el.addEventListener("mouseleave", () => scheduleHide());
+    // No canonical mapping — try user-defined Q&A as a last resort. This
+    // aligns with the popup copy ("for questions not in your vault") and
+    // prevents a saved Q like "email" from hijacking the standard email
+    // autofill path.
+    tryFillFromCustomQA(el);
   }
 
   const inputIframeChain = new WeakMap<Element, HTMLIFrameElement[]>();
@@ -1102,8 +1118,14 @@ import {
       isFillableInput,
     );
     const total = inputs.length;
+    // Custom-QA hits are user-authored coverage and must not inflate the
+    // dictionary's match rate — failed-mapping telemetry tracks how well
+    // FIELD_PATTERNS covers the form, not how many personal answers a user
+    // has saved.
     const matched = inputs.filter(
-      (el) => el.getAttribute(PROCESSED_ATTR) === "matched",
+      (el) =>
+        el.getAttribute(PROCESSED_ATTR) === "matched" &&
+        el.getAttribute("data-uv-source") !== "custom-qa",
     ).length;
     return { total, matched };
   }
@@ -1198,8 +1220,12 @@ import {
         isFillableInput,
       );
       if (inputs.length < FAILED_MAPPING_MIN_INPUTS) return;
+      // Mirror countFormMatches: custom-qa hits are user-authored coverage
+      // and must not inflate dictionary match-rate telemetry.
       const matched = inputs.filter(
-        (el) => el.getAttribute(PROCESSED_ATTR) === "matched",
+        (el) =>
+          el.getAttribute(PROCESSED_ATTR) === "matched" &&
+          el.getAttribute("data-uv-source") !== "custom-qa",
       ).length;
       if (matched / inputs.length >= FAILED_MAPPING_THRESHOLD) return;
       if (!document.body) return;
@@ -1614,6 +1640,36 @@ import {
     });
   }
 
+  let customQAPairs: CustomQA[] = [];
+
+  async function loadCustomQAIntoCache(): Promise<void> {
+    try {
+      customQAPairs = await loadCustomQA();
+    } catch {
+      customQAPairs = [];
+    }
+  }
+
+  function tryFillFromCustomQA(
+    el: HTMLInputElement | HTMLTextAreaElement,
+  ): boolean {
+    if (customQAPairs.length === 0) return false;
+    const label = getFieldLabelText(el);
+    if (!label) return false;
+    const result = findBestQAMatch(label, customQAPairs);
+    if (!result) return false;
+
+    // Only auto-fill when the field is empty so we never trample over
+    // something the user already typed.
+    if (!el.value) {
+      setNativeValue(el, result.pair.answer);
+    }
+    el.setAttribute(PROCESSED_ATTR, "matched");
+    el.setAttribute("data-uv-source", "custom-qa");
+    el.setAttribute("data-uv-qa-id", result.pair.id);
+    return true;
+  }
+
   function resetProcessing(): void {
     const roots: Array<Document | ShadowRoot> = [document];
     managedRoots.forEach((_host, root) => {
@@ -1625,6 +1681,8 @@ import {
         el.removeAttribute("data-uv-category");
         el.removeAttribute("data-uv-field");
         el.removeAttribute("data-uv-ai");
+        el.removeAttribute("data-uv-source");
+        el.removeAttribute("data-uv-qa-id");
       });
     });
   }
@@ -1657,13 +1715,18 @@ import {
   }
 
   async function init(): Promise<void> {
-    await loadVault();
+    await Promise.all([loadVault(), loadCustomQAIntoCache()]);
     injectStyles();
     buildButton();
     buildAiButton();
     scanPage();
     watchDom();
     watchStorage();
+    watchCustomQA((pairs) => {
+      customQAPairs = pairs;
+      resetProcessing();
+      scanPage();
+    });
     watchViewport();
   }
 
