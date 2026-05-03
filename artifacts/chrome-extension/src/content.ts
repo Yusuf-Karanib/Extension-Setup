@@ -566,6 +566,11 @@ import {
       e.stopPropagation();
       if (activeInput && activeValue !== null) {
         setNativeValue(activeInput, activeValue);
+        markFilled(activeInput);
+        // First explicit click on this site = consent to auto-fill the rest
+        // of this session's pages (the next steps of multi-page forms).
+        setAutoFillFlag(true);
+        autoFillAllMatched();
         flashSuccess();
       }
     });
@@ -853,6 +858,14 @@ import {
       el.setAttribute(PROCESSED_ATTR, "matched");
       el.setAttribute("data-uv-category", match.category);
       el.setAttribute("data-uv-field", match.field);
+
+      // Multi-page auto-fill: once the user has opted in for this origin
+      // this session, silently populate empty matched fields so they don't
+      // have to re-click the button on every step.
+      if (autoFillEnabled && !el.value) {
+        setNativeValue(el, value);
+        markFilled(el);
+      }
 
       el.addEventListener("focus", () => showButton(el, match, value));
       el.addEventListener("mouseenter", () => showButton(el, match, value));
@@ -1618,6 +1631,9 @@ import {
   function finishAi(success: boolean): void {
     aiStreaming = false;
     setAiButtonState(success ? "Done" : "Stopped", { success });
+    if (success && aiActiveInput) {
+      markFilled(aiActiveInput);
+    }
     setTimeout(resetAiButton, 1500);
     try {
       aiPort?.disconnect();
@@ -1625,6 +1641,159 @@ import {
       // ignore
     }
     aiPort = null;
+  }
+
+  // -------------------------------------------------------------------------
+  // Session-scoped auto-fill flag.
+  //
+  // Once the user clicks the per-field "Autofill" button on a site, we treat
+  // that as a green light to fill the rest of this site's fields for the rest
+  // of the browser session — including the next pages of multi-step forms
+  // (Workday, Greenhouse multi-step, etc). The flag lives in
+  // chrome.storage.session so it survives full page reloads and SPA
+  // navigation but is cleared when the user closes Chrome.
+  //
+  // Scope is keyed by origin so giving consent on jobs.acme.com doesn't leak
+  // to housing.example.com in the same browser session.
+  // -------------------------------------------------------------------------
+
+  const SESSION_AUTOFILL_KEY = `uv:autofill:enabled:${location.origin}`;
+  const FILLED_HIGHLIGHT_COLOR = "#dbeafe"; // Tailwind blue-100, very light blue
+  let autoFillEnabled = false;
+
+  /** Apply a subtle inline background colour so the user can see at a glance
+   *  which inputs were populated by us. We use setProperty(..., "important")
+   *  because some sites (Workday, Greenhouse) apply !important rules to their
+   *  own inputs. The original colour is preserved on data-uv-prev-bg in case
+   *  we ever want to restore it. */
+  function markFilled(el: HTMLInputElement | HTMLTextAreaElement): void {
+    if (el.getAttribute("data-uv-filled") === "true") return;
+    try {
+      const prev = el.style.backgroundColor;
+      if (prev) el.setAttribute("data-uv-prev-bg", prev);
+      el.style.setProperty(
+        "background-color",
+        FILLED_HIGHLIGHT_COLOR,
+        "important",
+      );
+      el.setAttribute("data-uv-filled", "true");
+    } catch {
+      // ignore — styling is best-effort
+    }
+  }
+
+  /** Strictly decode the persisted flag: only the exact shape we wrote
+   *  ({ enabled: true, ts: number }) counts as opted-in. Defensive against
+   *  any other truthy payload landing in this slot. */
+  function decodeAutoFillFlag(raw: unknown): boolean {
+    return (
+      typeof raw === "object" &&
+      raw !== null &&
+      (raw as { enabled?: unknown }).enabled === true
+    );
+  }
+
+  function loadAutoFillFlag(): Promise<void> {
+    return new Promise((resolve) => {
+      if (typeof chrome === "undefined" || !chrome.storage?.session) {
+        resolve();
+        return;
+      }
+      try {
+        chrome.storage.session.get([SESSION_AUTOFILL_KEY], (result) => {
+          autoFillEnabled = decodeAutoFillFlag(result?.[SESSION_AUTOFILL_KEY]);
+          resolve();
+        });
+      } catch {
+        resolve();
+      }
+    });
+  }
+
+  function setAutoFillFlag(enabled: boolean): void {
+    autoFillEnabled = enabled;
+    if (typeof chrome === "undefined" || !chrome.storage?.session) return;
+    try {
+      if (enabled) {
+        chrome.storage.session.set({
+          [SESSION_AUTOFILL_KEY]: { enabled: true, ts: Date.now() },
+        });
+      } else {
+        chrome.storage.session.remove(SESSION_AUTOFILL_KEY);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  /** Sweep every fillable input we can see and silently fill the ones that
+   *  match a known field pattern AND are still empty. This is what runs
+   *  after the user opts in (button click) and on every subsequent page
+   *  load / SPA route change. */
+  function autoFillAllMatched(): number {
+    if (!autoFillEnabled) return 0;
+    const roots: Array<Document | ShadowRoot> = [document];
+    managedRoots.forEach((_entry, root) => {
+      if (!roots.includes(root)) roots.push(root);
+    });
+    let filled = 0;
+    for (const root of roots) {
+      deepQueryAll(root, "input, textarea").forEach((el) => {
+        if (!isFillableInput(el)) return;
+        if (el.value) return;
+        const match = matchInputToField(el);
+        if (!match) return;
+        const value = getValueForMatch(match);
+        if (!value) return;
+        setNativeValue(el, value);
+        markFilled(el);
+        filled += 1;
+      });
+    }
+    return filled;
+  }
+
+  /** Workday and similar SPA forms swap pages via history.pushState without
+   *  a full reload. Hook navigation events so we re-attempt auto-fill when
+   *  the URL changes — the MutationObserver catches new fields too, but a
+   *  navigation tick is more reliable for "Next" button transitions. */
+  function watchNavigation(): void {
+    const sweep = () => {
+      if (!autoFillEnabled) return;
+      // Defer so the new page's inputs have time to mount.
+      setTimeout(() => autoFillAllMatched(), 350);
+      setTimeout(() => autoFillAllMatched(), 1200);
+    };
+    window.addEventListener("popstate", sweep);
+    window.addEventListener("hashchange", sweep);
+    // Some sites (or other extensions) freeze or redefine history methods
+    // with non-writable descriptors. Check before assigning so we never
+    // throw into the host page's console.
+    const wrap = (method: "pushState" | "replaceState") => {
+      try {
+        const proto = Object.getPrototypeOf(history) as History;
+        const desc =
+          Object.getOwnPropertyDescriptor(history, method) ??
+          Object.getOwnPropertyDescriptor(proto, method);
+        if (desc && desc.writable === false && desc.configurable === false) {
+          return;
+        }
+        const original = history[method];
+        if (typeof original !== "function") return;
+        history[method] = function patched(
+          this: History,
+          ...args: Parameters<typeof original>
+        ) {
+          const result = original.apply(this, args);
+          sweep();
+          return result;
+        } as typeof original;
+      } catch {
+        // ignore — best-effort patch
+      }
+    };
+    wrap("pushState");
+    wrap("replaceState");
   }
 
   function loadVault(): Promise<void> {
@@ -1663,6 +1832,7 @@ import {
     // something the user already typed.
     if (!el.value) {
       setNativeValue(el, result.pair.answer);
+      markFilled(el);
     }
     el.setAttribute(PROCESSED_ATTR, "matched");
     el.setAttribute("data-uv-source", "custom-qa");
@@ -1690,10 +1860,23 @@ import {
   function watchStorage(): void {
     if (typeof chrome === "undefined" || !chrome.storage?.onChanged) return;
     chrome.storage.onChanged.addListener((changes, area) => {
-      if (area !== "local" || !(STORAGE_KEY in changes)) return;
-      vault = (changes[STORAGE_KEY].newValue as VaultData) ?? null;
-      resetProcessing();
-      scanPage();
+      if (area === "local" && STORAGE_KEY in changes) {
+        vault = (changes[STORAGE_KEY].newValue as VaultData) ?? null;
+        resetProcessing();
+        scanPage();
+        if (autoFillEnabled) autoFillAllMatched();
+        return;
+      }
+      // Sync the session-scoped auto-fill flag across same-origin frames /
+      // tabs so opting in one place takes effect everywhere immediately.
+      if (area === "session" && SESSION_AUTOFILL_KEY in changes) {
+        const next = decodeAutoFillFlag(
+          changes[SESSION_AUTOFILL_KEY].newValue,
+        );
+        const wasEnabled = autoFillEnabled;
+        autoFillEnabled = next;
+        if (next && !wasEnabled) autoFillAllMatched();
+      }
     });
   }
 
@@ -1715,13 +1898,24 @@ import {
   }
 
   async function init(): Promise<void> {
-    await Promise.all([loadVault(), loadCustomQAIntoCache()]);
+    await Promise.all([
+      loadVault(),
+      loadCustomQAIntoCache(),
+      loadAutoFillFlag(),
+    ]);
     injectStyles();
     buildButton();
     buildAiButton();
     scanPage();
+    // If the user already opted in earlier this session (e.g. they clicked
+    // Autofill on page 1 of a Workday flow and the form just navigated to
+    // page 2), silently fill the new page now without waiting for hover.
+    if (autoFillEnabled) {
+      autoFillAllMatched();
+    }
     watchDom();
     watchStorage();
+    watchNavigation();
     watchCustomQA((pairs) => {
       customQAPairs = pairs;
       resetProcessing();
