@@ -493,6 +493,12 @@ interface DraftOutreachRequest {
   pageTitle: string;
   domainType: OutreachDomain;
   requirementsText?: string;
+  /** "referral" produces a short LinkedIn DM asking for a referral
+   *  to the role; "cold" (default) produces the existing 3–5 sentence
+   *  cold-outreach email. The Networking tab in the popup uses
+   *  "referral"; the content-script overlay continues to default to
+   *  "cold" for backwards compatibility. */
+  intent?: "referral" | "cold";
 }
 
 function buildContactSearchUrl(req: FindContactsRequest): string {
@@ -656,6 +662,42 @@ function buildDraftOutreachMessages(
   req: DraftOutreachRequest,
   profileText: string,
 ): { role: "system" | "user"; content: string }[] {
+  // Branch the system prompt on intent. "referral" is much shorter
+  // and tuned for LinkedIn DMs (300-char InMail-friendly), "cold" is
+  // the original email-length prompt the content-script overlay uses.
+  if (req.intent === "referral") {
+    const system =
+      "You write short, polite LinkedIn DMs requesting a referral to a specific job. " +
+      "Strict constraints: 2–4 sentences, under 600 characters total (LinkedIn InMail-friendly). " +
+      "Open with a one-line warm hook tying the sender's background to the recipient's company or team. " +
+      "State the role the sender is interested in and ask if the recipient would be open to referring them, OR to a brief 15-minute chat. " +
+      "Do NOT invent facts about the recipient. Use only facts present in the sender's profile. " +
+      "Address the recipient by first name only. " +
+      'Output ONLY the message body — no subject line, no greeting placeholder like "[Name]", no markdown, no preamble, no signature/sign-off line.';
+    const recipientLine = req.contactRole
+      ? `${req.contactName} (${req.contactRole})`
+      : req.contactName;
+    const user = [
+      `Recipient (LinkedIn contact at the target company): ${recipientLine}`,
+      `Target company: ${req.orgHint}`,
+      `Job listing URL: ${req.pageUrl}`,
+      `Job listing title: ${req.pageTitle}`,
+      req.requirementsText
+        ? `\nKey listing details:\n${req.requirementsText.slice(0, 1500)}`
+        : "",
+      "",
+      "Sender profile (JSON):",
+      profileText,
+      "",
+      "Write the LinkedIn DM body. End with a soft ask (referral or 15-min chat).",
+    ]
+      .filter(Boolean)
+      .join("\n");
+    return [
+      { role: "system", content: system },
+      { role: "user", content: user },
+    ];
+  }
   const style =
     req.domainType === "Rental"
       ? "rental inquiry / tour request — warm but professional"
@@ -772,6 +814,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       typeof req.requirementsText === "string"
         ? req.requirementsText.slice(0, 4000)
         : undefined,
+    // Whitelist the literal "referral" — anything else (or absent)
+    // falls back to the "cold" email path, which is what the existing
+    // content-script overlay relies on.
+    intent: req.intent === "referral" ? "referral" : "cold",
   };
   draftOutreachOnce(sanitized)
     .then(sendResponse)

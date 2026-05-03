@@ -43,7 +43,7 @@ import {
   type ScrapedPage,
 } from "./lib/page-analysis";
 
-type PopupTab = TabId | "qa";
+type PopupTab = TabId | "qa" | "networking";
 
 const TABS: { id: PopupTab; label: string; icon: ReactNode }[] = [
   {
@@ -88,6 +88,15 @@ const TABS: { id: PopupTab; label: string; icon: ReactNode }[] = [
     icon: (
       <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth={2}>
         <path strokeLinecap="round" strokeLinejoin="round" d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z" />
+      </svg>
+    ),
+  },
+  {
+    id: "networking",
+    label: "Network",
+    icon: (
+      <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth={2}>
+        <path strokeLinecap="round" strokeLinejoin="round" d="M17 20h5v-2a4 4 0 00-3-3.87M9 20H4v-2a4 4 0 013-3.87m6 5.87v-2a4 4 0 00-4-4H8a4 4 0 00-4 4v2m8-10a4 4 0 100-8 4 4 0 000 8zm6-2a3 3 0 100-6 3 3 0 000 6z" />
       </svg>
     ),
   },
@@ -323,7 +332,7 @@ export default function Popup() {
         />
       ) : (
       <>
-      <nav className="grid grid-cols-5 border-b border-gray-200 bg-gray-50">
+      <nav className="grid grid-cols-6 border-b border-gray-200 bg-gray-50">
         {TABS.map((tab) => {
           const isActive = activeTab === tab.id;
           return (
@@ -347,7 +356,9 @@ export default function Popup() {
       </nav>
 
       <div className="flex-1 overflow-y-auto p-4 max-h-[440px] space-y-3">
-        {activeTab !== "qa" && <MatchScore vault={data} />}
+        {activeTab !== "qa" && activeTab !== "networking" && (
+          <MatchScore vault={data} />
+        )}
         {/* Strict domain isolation: the Jobs tab uses a Jobs-only Paste
             Resume + Edit & Review flow. Other tabs keep the generic PDF
             DocumentParser, scoped to their own hint. */}
@@ -359,13 +370,15 @@ export default function Popup() {
             }
           />
         )}
-        {activeTab !== "qa" && activeTab !== "jobs" && (
-          <DocumentParser
-            currentData={data}
-            onApply={(merged) => setData(merged)}
-            defaultHint={activeTab}
-          />
-        )}
+        {activeTab !== "qa" &&
+          activeTab !== "jobs" &&
+          activeTab !== "networking" && (
+            <DocumentParser
+              currentData={data}
+              onApply={(merged) => setData(merged)}
+              defaultHint={activeTab}
+            />
+          )}
         {activeTab === "jobs" && (
           <>
             <JobsForm data={data.jobs} onChange={(field, value) => updateField("jobs", field, value)} />
@@ -382,12 +395,453 @@ export default function Popup() {
           <FreelanceForm data={data.freelance} onChange={(field, value) => updateField("freelance", field, value)} />
         )}
         {activeTab === "qa" && <CustomQAEditor />}
+        {activeTab === "networking" && <NetworkingPanel />}
       </div>
 
       <footer className="px-4 py-2 border-t border-gray-100 bg-gray-50 text-[11px] text-gray-400 text-center">
         Profile data stays in your browser. PDF imports use your Supabase AI parser.
       </footer>
       </>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Networking Panel — surfaces the existing FIND_CONTACTS + DRAFT_OUTREACH
+// background handlers from the popup. When the active tab is a company's
+// job page we extract the company name + page title, hand them to the
+// model to get a few likely LinkedIn contacts (with a `site:linkedin.com/in`
+// Google search URL as the verifiable backstop), then per-contact draft a
+// short referral DM via the new "referral" intent on DRAFT_OUTREACH.
+//
+// Privacy note: the popup is user-initiated, so we don't go through the
+// content script's privacy / dealbreaker / category gates here — the user
+// explicitly opened the Networking tab and pressed "Find Contacts".
+// ---------------------------------------------------------------------------
+
+interface NetworkingContact {
+  name: string;
+  role: string;
+  rationale: string;
+}
+
+interface PageContext {
+  url: string;
+  title: string;
+  /** Best-effort company guess derived from `title` (split on `|` / ` - ` /
+   *  ` at ` / ` @ `). User can override via the editable input. */
+  companyGuess: string;
+}
+
+/** Heuristic: most ATS pages title themselves "Senior Engineer at Acme" or
+ *  "Acme | Careers | Senior Engineer". We try the most reliable splits in
+ *  order; the user can always edit the result before searching. */
+function stripAtsSuffixes(s: string): string {
+  return s.replace(/\b(careers?|jobs?|hiring|apply|job application)\b/gi, "").trim();
+}
+
+function guessCompanyFromTitle(title: string): string {
+  const t = (title ?? "").trim();
+  if (!t) return "";
+  // "Role at Company" / "Role @ Company"
+  const atMatch = /\s(?:at|@)\s+(.+?)(?:\s*[|·\-—]|$)/i.exec(t);
+  if (atMatch?.[1]) return stripAtsSuffixes(atMatch[1]).slice(0, 100);
+  // "Company | Role" or "Company · Role" or "Company - Role"
+  const parts = t.split(/\s*[|·]\s*|\s+[-–—]\s+/);
+  if (parts.length >= 2) {
+    // Prefer the shorter side as the company name — role descriptions tend
+    // to be longer ("Senior Software Engineer, Frontend Platform").
+    const a = parts[0].trim();
+    const b = parts[parts.length - 1].trim();
+    const candidate = a.length <= b.length ? a : b;
+    return stripAtsSuffixes(candidate).slice(0, 100);
+  }
+  return t.slice(0, 100);
+}
+
+interface FindContactsResult {
+  ok: boolean;
+  contacts?: NetworkingContact[];
+  searchUrl?: string;
+  error?: string;
+}
+
+interface GenerateMessageResult {
+  ok: boolean;
+  text?: string;
+  error?: string;
+}
+
+function NetworkingPanel() {
+  const [page, setPage] = useState<PageContext | null>(null);
+  const [company, setCompany] = useState("");
+  const [contacts, setContacts] = useState<NetworkingContact[] | null>(null);
+  const [searchUrl, setSearchUrl] = useState<string | null>(null);
+  const [findError, setFindError] = useState<string | null>(null);
+  const [finding, setFinding] = useState(false);
+  // Per-contact message state, keyed by index-prefixed `${i}::${name}::${role}`
+  // so two contacts the model emits with identical name+role (rare but it
+  // happens — Anthropic occasionally repeats) don't collapse into one row
+  // with shared state.
+  const [messages, setMessages] = useState<Record<string, string>>({});
+  const [draftingKey, setDraftingKey] = useState<string | null>(null);
+  const [draftError, setDraftError] = useState<Record<string, string>>({});
+  // Monotonic search-session id. Each Find-Contacts press bumps this; any
+  // in-flight DRAFT_OUTREACH or FIND_CONTACTS response from an older
+  // session is discarded so a slow draft from the previous company can't
+  // overwrite messages on the new company's contact list.
+  const sessionRef = useRef(0);
+
+  // Read the active tab's URL + title once on mount. We deliberately use
+  // chrome.tabs.query rather than executeScript — a title is enough to
+  // seed the company guess, and it works on chrome:// / Web Store pages
+  // where executeScript would throw.
+  useEffect(() => {
+    if (typeof chrome === "undefined" || !chrome.tabs?.query) return;
+    chrome.tabs.query({ active: true, lastFocusedWindow: true }, (tabs) => {
+      const tab = tabs[0];
+      const url = tab?.url ?? "";
+      const title = tab?.title ?? "";
+      const companyGuess = guessCompanyFromTitle(title);
+      setPage({ url, title, companyGuess });
+      setCompany(companyGuess);
+    });
+  }, []);
+
+  function contactKey(c: NetworkingContact, index: number): string {
+    return `${index}::${c.name}::${c.role}`;
+  }
+
+  async function handleFindContacts(): Promise<void> {
+    const orgHint = company.trim();
+    if (!orgHint) {
+      setFindError("Enter a company name to search for contacts.");
+      return;
+    }
+    // Bump the session id BEFORE clearing state — any in-flight draft
+    // response will check sessionRef.current and short-circuit.
+    sessionRef.current += 1;
+    const session = sessionRef.current;
+    setFinding(true);
+    setFindError(null);
+    setContacts(null);
+    setSearchUrl(null);
+    setMessages({});
+    setDraftError({});
+    setDraftingKey(null);
+    try {
+      const result = await new Promise<FindContactsResult>((resolve) => {
+        chrome.runtime.sendMessage(
+          {
+            type: "FIND_CONTACTS",
+            orgHint,
+            pageUrl: page?.url ?? "",
+            pageTitle: page?.title ?? "",
+            domainType: "Job",
+          },
+          (resp: FindContactsResult | undefined) => {
+            // chrome.runtime.lastError fires when the background SW is
+            // gone; surface it as an error rather than a silent hang.
+            const lastErr = chrome.runtime.lastError?.message;
+            if (lastErr) {
+              resolve({ ok: false, error: lastErr });
+              return;
+            }
+            resolve(resp ?? { ok: false, error: "No response from background." });
+          },
+        );
+      });
+      // Discard if a newer Find-Contacts press has superseded this one.
+      if (sessionRef.current !== session) return;
+      if (result.searchUrl) setSearchUrl(result.searchUrl);
+      if (result.ok && result.contacts) {
+        setContacts(result.contacts);
+      } else {
+        setFindError(result.error ?? "Couldn't find contacts.");
+      }
+    } catch (err) {
+      if (sessionRef.current !== session) return;
+      setFindError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (sessionRef.current === session) setFinding(false);
+    }
+  }
+
+  async function handleGenerateMessage(
+    c: NetworkingContact,
+    index: number,
+  ): Promise<void> {
+    const key = contactKey(c, index);
+    // Snapshot the session id at request time so a draft kicked off
+    // before the user pressed Find-Contacts again is dropped on arrival
+    // (otherwise a slow Anthropic call could overwrite a fresh row).
+    const session = sessionRef.current;
+    setDraftingKey(key);
+    setDraftError((prev) => {
+      const { [key]: _omit, ...rest } = prev;
+      return rest;
+    });
+    try {
+      const result = await new Promise<GenerateMessageResult>((resolve) => {
+        chrome.runtime.sendMessage(
+          {
+            type: "DRAFT_OUTREACH",
+            contactName: c.name,
+            contactRole: c.role,
+            orgHint: company.trim(),
+            pageUrl: page?.url ?? "",
+            pageTitle: page?.title ?? "",
+            domainType: "Job",
+            intent: "referral",
+          },
+          (resp: GenerateMessageResult | undefined) => {
+            const lastErr = chrome.runtime.lastError?.message;
+            if (lastErr) {
+              resolve({ ok: false, error: lastErr });
+              return;
+            }
+            resolve(resp ?? { ok: false, error: "No response from background." });
+          },
+        );
+      });
+      if (sessionRef.current !== session) return;
+      if (result.ok && result.text) {
+        setMessages((prev) => ({ ...prev, [key]: result.text! }));
+      } else {
+        setDraftError((prev) => ({
+          ...prev,
+          [key]: result.error ?? "Couldn't generate message.",
+        }));
+      }
+    } catch (err) {
+      if (sessionRef.current !== session) return;
+      setDraftError((prev) => ({
+        ...prev,
+        [key]: err instanceof Error ? err.message : String(err),
+      }));
+    } finally {
+      if (sessionRef.current === session && draftingKey === key) {
+        setDraftingKey(null);
+      } else if (sessionRef.current === session) {
+        // Another contact's draft replaced ours as the active one;
+        // don't blow that away. Just clear ours if we're still it.
+        setDraftingKey((curr) => (curr === key ? null : curr));
+      }
+    }
+  }
+
+  async function handleCopy(text: string): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast({ kind: "success", title: "Copied to clipboard" });
+    } catch {
+      showToast({
+        kind: "error",
+        title: "Couldn't copy",
+        description: "Select and copy the message manually.",
+      });
+    }
+  }
+
+  function buildContactSearchUrl(c: NetworkingContact): string {
+    // Mirror the background's audience query but pin the named person so
+    // the user lands on the right LinkedIn profile (or close to it).
+    const q = `"${c.name}" "${company.trim()}" site:linkedin.com/in`;
+    return `https://www.google.com/search?q=${encodeURIComponent(q)}`;
+  }
+
+  function openExternal(url: string): void {
+    if (typeof chrome !== "undefined" && chrome.tabs?.create) {
+      chrome.tabs.create({ url });
+      return;
+    }
+    window.open(url, "_blank", "noopener,noreferrer");
+  }
+
+  return (
+    <div className="space-y-3">
+      <div className="rounded-md border border-gray-200 bg-gray-50 p-3 space-y-2">
+        <label className="block text-[11px] font-semibold text-gray-700 uppercase tracking-wide">
+          Company on this tab
+        </label>
+        <input
+          type="text"
+          value={company}
+          onChange={(e) => setCompany(e.target.value)}
+          placeholder="e.g. Acme Corp"
+          className="w-full px-3 py-2 text-sm border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-cyan-500 focus:border-transparent bg-white"
+        />
+        {page?.title && (
+          <p className="text-[11px] text-gray-500 truncate" title={page.title}>
+            From tab: {page.title}
+          </p>
+        )}
+        <button
+          type="button"
+          onClick={() => void handleFindContacts()}
+          disabled={finding || !company.trim()}
+          className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-sm font-medium text-white bg-gradient-to-r from-cyan-500 to-blue-600 rounded-md hover:from-cyan-600 hover:to-blue-700 disabled:opacity-60 disabled:cursor-not-allowed transition"
+        >
+          {finding ? (
+            <>
+              <svg className="w-4 h-4 animate-spin" fill="none" viewBox="0 0 24 24">
+                <circle cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" className="opacity-25" />
+                <path fill="currentColor" className="opacity-75" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z" />
+              </svg>
+              Searching…
+            </>
+          ) : (
+            <>
+              <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth={2}>
+                <path strokeLinecap="round" strokeLinejoin="round" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+              </svg>
+              Find recruiters &amp; hiring managers
+            </>
+          )}
+        </button>
+        {findError && (
+          <div className="text-[11px] text-red-600 bg-red-50 border border-red-100 rounded-md p-2 space-y-1">
+            <p>{findError}</p>
+            {searchUrl && (
+              <button
+                type="button"
+                onClick={() => openExternal(searchUrl)}
+                className="text-cyan-700 underline hover:text-cyan-800"
+              >
+                Search LinkedIn manually →
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      {contacts && contacts.length === 0 && (
+        <p className="text-xs text-gray-500 text-center py-4">
+          No contacts found. Try adjusting the company name.
+        </p>
+      )}
+
+      {contacts && contacts.length > 0 && (
+        <div className="space-y-2">
+          {contacts.map((c, i) => {
+            const key = contactKey(c, i);
+            const message = messages[key];
+            const error = draftError[key];
+            const drafting = draftingKey === key;
+            const linkedInUrl = buildContactSearchUrl(c);
+            return (
+              <div
+                key={key}
+                className="rounded-md border border-gray-200 bg-white p-3 space-y-2"
+              >
+                <div>
+                  <p className="text-sm font-semibold text-gray-900 leading-tight">
+                    {c.name}
+                  </p>
+                  <p className="text-[11px] text-gray-600 mt-0.5">{c.role}</p>
+                  {c.rationale && (
+                    <p className="text-[11px] text-gray-500 mt-1 leading-snug">
+                      {c.rationale}
+                    </p>
+                  )}
+                </div>
+                {!message && (
+                  <button
+                    type="button"
+                    onClick={() => void handleGenerateMessage(c, i)}
+                    disabled={drafting}
+                    className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-cyan-700 bg-cyan-50 border border-cyan-200 rounded-md hover:bg-cyan-100 disabled:opacity-60 disabled:cursor-not-allowed transition"
+                  >
+                    {drafting ? (
+                      <>
+                        <svg className="w-3 h-3 animate-spin" fill="none" viewBox="0 0 24 24">
+                          <circle cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" className="opacity-25" />
+                          <path fill="currentColor" className="opacity-75" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z" />
+                        </svg>
+                        Drafting…
+                      </>
+                    ) : (
+                      <>
+                        <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth={2}>
+                          <path strokeLinecap="round" strokeLinejoin="round" d="M9.663 17h4.673M12 3v1m6.364 1.636l-.707.707M21 12h-1M4 12H3m3.343-5.657l-.707-.707m2.828 9.9a5 5 0 117.072 0l-.548.547A3.374 3.374 0 0014 18.469V19a2 2 0 11-4 0v-.531c0-.895-.356-1.754-.988-2.386l-.548-.547z" />
+                        </svg>
+                        Generate referral request
+                      </>
+                    )}
+                  </button>
+                )}
+                {error && (
+                  <p className="text-[11px] text-red-600 bg-red-50 border border-red-100 rounded-md p-2">
+                    {error}
+                  </p>
+                )}
+                {message && (
+                  <>
+                    <textarea
+                      value={message}
+                      onChange={(e) =>
+                        setMessages((prev) => ({ ...prev, [key]: e.target.value }))
+                      }
+                      rows={5}
+                      className="w-full px-2.5 py-2 text-xs leading-relaxed border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-cyan-500 focus:border-transparent resize-none"
+                    />
+                    <div className="flex gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void handleCopy(message)}
+                        className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1.5 text-xs font-medium text-gray-700 bg-gray-100 border border-gray-200 rounded-md hover:bg-gray-200 transition"
+                      >
+                        <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth={2}>
+                          <path strokeLinecap="round" strokeLinejoin="round" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" />
+                        </svg>
+                        Copy
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openExternal(linkedInUrl)}
+                        className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1.5 text-xs font-medium text-white bg-[#0a66c2] rounded-md hover:bg-[#0855a5] transition"
+                      >
+                        <svg className="w-3.5 h-3.5" fill="currentColor" viewBox="0 0 24 24">
+                          <path d="M20.447 20.452h-3.554v-5.569c0-1.328-.027-3.037-1.852-3.037-1.853 0-2.136 1.445-2.136 2.939v5.667H9.351V9h3.414v1.561h.046c.477-.9 1.637-1.85 3.37-1.85 3.601 0 4.267 2.37 4.267 5.455v6.286zM5.337 7.433a2.062 2.062 0 01-2.063-2.065 2.063 2.063 0 112.063 2.065zm1.782 13.019H3.555V9h3.564v11.452zM22.225 0H1.771C.792 0 0 .774 0 1.729v20.542C0 23.227.792 24 1.771 24h20.451C23.2 24 24 23.227 24 22.271V1.729C24 .774 23.2 0 22.222 0h.003z" />
+                        </svg>
+                        Open LinkedIn
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleGenerateMessage(c, i)}
+                        disabled={drafting}
+                        title="Regenerate"
+                        aria-label="Regenerate message"
+                        className="inline-flex items-center justify-center w-8 px-1.5 py-1.5 text-xs text-gray-600 bg-gray-100 border border-gray-200 rounded-md hover:bg-gray-200 disabled:opacity-60 disabled:cursor-not-allowed transition"
+                      >
+                        <svg className={`w-3.5 h-3.5 ${drafting ? "animate-spin" : ""}`} fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth={2}>
+                          <path strokeLinecap="round" strokeLinejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                        </svg>
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            );
+          })}
+          {searchUrl && (
+            <button
+              type="button"
+              onClick={() => openExternal(searchUrl)}
+              className="w-full text-[11px] text-cyan-700 hover:text-cyan-800 underline py-1"
+            >
+              Open broader LinkedIn search →
+            </button>
+          )}
+        </div>
+      )}
+
+      {!contacts && !findError && (
+        <p className="text-[11px] text-gray-500 text-center px-4 leading-relaxed">
+          Find recruiters and hiring managers at this company, then generate a
+          short referral request you can paste into LinkedIn.
+        </p>
       )}
     </div>
   );
