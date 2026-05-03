@@ -23,6 +23,7 @@ export default defineConfig(async ({ command }) => {
           input: {
             popup: path.resolve(import.meta.dirname, "popup.html"),
             dashboard: path.resolve(import.meta.dirname, "dashboard.html"),
+            options: path.resolve(import.meta.dirname, "options.html"),
           },
           output: {
             entryFileNames: "[name].js",

@@ -4,13 +4,21 @@
   "description": "A Chrome Extension built with Vite + React + TypeScript + Tailwind CSS",
   "version": "1.0.0",
   "permissions": ["storage", "activeTab", "scripting", "alarms"],
-  "host_permissions": ["https://api.openai.com/*", "https://*.supabase.co/*"],
+  "host_permissions": [
+    "https://api.openai.com/*",
+    "https://api.anthropic.com/*",
+    "https://*.supabase.co/*"
+  ],
   "background": {
     "service_worker": "background.js"
   },
   "action": {
     "default_popup": "popup.html",
     "default_title": "My Chrome Extension"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
   },
   "content_scripts": [
     {
