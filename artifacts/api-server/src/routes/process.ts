@@ -41,7 +41,12 @@ import {
   fetchVaultByUserId,
   isVaultFetchConfigured,
 } from "../lib/vaultFetcher";
-import { navigateAndFill } from "../lib/playwrightWorker";
+import { navigateFillAndSubmit } from "../lib/playwrightWorker";
+import {
+  markQueueCompleted,
+  markQueueFailed,
+  uploadFailureScreenshot,
+} from "../lib/queueUpdater";
 
 const router: IRouter = Router();
 
@@ -53,11 +58,24 @@ router.post("/process", (req: Request, res: Response): void => {
     user_id?: unknown;
     vault?: unknown;
     openai_key?: unknown;
+    meta?: unknown;
   };
 
   const targetUrl =
     typeof body.target_url === "string" ? body.target_url.trim() : "";
   const userId = typeof body.user_id === "string" ? body.user_id.trim() : "";
+  // The Edge Function forwards `meta.queue_id` so the worker can write
+  // status back to the same submission_queue row that triggered it.
+  // Without it we still run the browser flow (popup callers don't have a
+  // queue row), we just skip the write-back.
+  const queueId = ((): string | null => {
+    const m = body.meta;
+    if (m && typeof m === "object" && !Array.isArray(m)) {
+      const q = (m as Record<string, unknown>)["queue_id"];
+      if (typeof q === "string" && q.length > 0) return q;
+    }
+    return null;
+  })();
   // Optional plaintext vault override. Until a passphrase delivery channel
   // exists, the queue path can't decrypt user_vaults rows; callers that
   // already hold plaintext (the popup, tests, future passphrase relay)
@@ -100,15 +118,25 @@ router.post("/process", (req: Request, res: Response): void => {
   // "processing" until a future callback marks it completed/failed.
   res.status(202).json({ accepted: true, target_url: targetUrl, user_id: userId });
 
-  void runProcessJob(req, targetUrl, userId, vaultOverride, openaiKey).catch((err) => {
+  void runProcessJob(
+    req,
+    targetUrl,
+    userId,
+    vaultOverride,
+    openaiKey,
+    queueId,
+  ).catch((err) => {
+    const message = err instanceof Error ? err.message : String(err);
     req.log.error(
-      {
-        err: err instanceof Error ? err.message : String(err),
-        userId,
-        targetUrl,
-      },
+      { err: message, userId, targetUrl, queueId },
       "process_job_crashed",
     );
+    if (queueId) {
+      // Crash inside runProcessJob means we never wrote a terminal
+      // status; mark the queue row failed with the bare error so the
+      // user sees *something* in the popup.
+      void markQueueFailed(queueId, `worker_crashed: ${message}`, null);
+    }
   });
 });
 
@@ -118,6 +146,7 @@ async function runProcessJob(
   userId: string,
   vaultOverride: Record<string, unknown> | null,
   openaiKey: string | undefined,
+  queueId: string | null,
 ): Promise<void> {
   await acquireJobSlot();
   try {
@@ -128,14 +157,14 @@ async function runProcessJob(
     try {
       await assertSafeTargetUrlAsync(targetUrl);
     } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
       req.log.warn(
-        {
-          userId,
-          targetUrl,
-          err: err instanceof Error ? err.message : String(err),
-        },
+        { userId, targetUrl, err: message, queueId },
         "process_ssrf_blocked",
       );
+      if (queueId) {
+        await markQueueFailed(queueId, `ssrf_blocked: ${message}`, null);
+      }
       return;
     }
 
@@ -167,28 +196,70 @@ async function runProcessJob(
 
     const vaultForFiller: Record<string, unknown> = vaultOverride ?? {};
 
-    // 2. Launch, navigate, and fill. Stealth evasions are baked into the
-    //    launched Chromium via playwright-extra's plugin registration.
-    //    The filler uses locator.fill() / locator.selectOption() and
-    //    pauses on essay textareas to call OpenAI when a key is present.
-    const result = await navigateAndFill(targetUrl, vaultForFiller, {
+    // 2. Launch -> navigate -> fill -> submit. Stealth evasions are baked
+    //    into the Chromium launch via playwright-extra. On any failure
+    //    the worker captures a viewport screenshot before the context is
+    //    closed; we upload it to Supabase Storage and link it from the
+    //    queue row's logs so the user has something to triage from.
+    const result = await navigateFillAndSubmit(targetUrl, vaultForFiller, {
       ...(openaiKey ? { openaiKey } : {}),
     });
-    req.log.info(
+
+    if (result.ok) {
+      req.log.info(
+        {
+          userId,
+          targetUrl,
+          queueId,
+          finalUrl: result.navigate.finalUrl,
+          statusCode: result.navigate.statusCode,
+          loadMs: result.navigate.loadMs,
+          fieldsDetected: result.fill.fieldsDetected,
+          shortFilled: result.fill.shortFilled,
+          selectsFilled: result.fill.selectsFilled,
+          essaysGenerated: result.fill.essaysGenerated,
+          essaysFailed: result.fill.essaysFailed,
+          submitted: result.submit.submitted,
+          confirmation: result.submit.confirmation,
+          buttonLabel: result.submit.buttonLabel,
+        },
+        "process_job_completed",
+      );
+      if (queueId) {
+        const summary = `Filled ${result.fill.shortFilled + result.fill.selectsFilled + result.fill.essaysGenerated}/${result.fill.fieldsDetected} fields, submitted via "${result.submit.buttonLabel}", confirmed by ${result.submit.confirmation}.`;
+        await markQueueCompleted(queueId, summary);
+      }
+      return;
+    }
+
+    // Failure path: upload screenshot (best effort) and write `failed`.
+    let screenshotUrl: string | null = null;
+    if (queueId && result.screenshot) {
+      screenshotUrl = await uploadFailureScreenshot(
+        result.screenshot,
+        queueId,
+      );
+    }
+    req.log.warn(
       {
         userId,
         targetUrl,
-        finalUrl: result.finalUrl,
-        statusCode: result.statusCode,
-        loadMs: result.loadMs,
-        fieldsDetected: result.fill.fieldsDetected,
-        shortFilled: result.fill.shortFilled,
-        selectsFilled: result.fill.selectsFilled,
-        essaysGenerated: result.fill.essaysGenerated,
-        essaysFailed: result.fill.essaysFailed,
+        queueId,
+        stage: result.stage,
+        err: result.error,
+        hasScreenshot: Boolean(result.screenshot),
+        screenshotUrl,
+        fieldsDetected: result.fill?.fieldsDetected ?? null,
       },
-      "process_job_completed",
+      "process_job_failed",
     );
+    if (queueId) {
+      await markQueueFailed(
+        queueId,
+        `${result.stage}_failed: ${result.error}`,
+        screenshotUrl,
+      );
+    }
   } finally {
     releaseJobSlot();
   }

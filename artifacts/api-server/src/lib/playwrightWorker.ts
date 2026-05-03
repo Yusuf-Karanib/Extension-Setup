@@ -20,6 +20,7 @@ import StealthPlugin from "puppeteer-extra-plugin-stealth";
 import type { Browser, Page } from "playwright";
 import { logger } from "./logger";
 import { fillForm, type FillOptions, type FillResult } from "./playwrightFiller";
+import { submit, type SubmitOptions, type SubmitResult } from "./playwrightSubmitter";
 
 // puppeteer-extra-plugin-stealth registers a bundle of evasions
 // (navigator.webdriver, chrome.runtime, languages, etc.). Calling .use()
@@ -136,6 +137,120 @@ export async function navigate(
 
 export interface NavigateAndFillResult extends NavigateResult {
   fill: FillResult;
+}
+
+export type SubmitFlowResult =
+  | {
+      ok: true;
+      navigate: NavigateResult;
+      fill: FillResult;
+      submit: SubmitResult;
+    }
+  | {
+      ok: false;
+      error: string;
+      stage: "navigate" | "fill" | "submit";
+      // PNG bytes of the page at the moment of failure, when capturable.
+      // null when the failure happened before a usable page existed
+      // (e.g. browser launch, DNS, SSRF reject).
+      screenshot: Buffer | null;
+      // Best-effort partials so callers can still log progress.
+      navigate?: NavigateResult;
+      fill?: FillResult;
+    };
+
+// Full pipeline: goto -> fill -> submit. Owns the browser context so a
+// failure at any stage can capture a screenshot of the live page before
+// the context is torn down. /api/process orchestrates upload + queue
+// status writes from the returned shape.
+export async function navigateFillAndSubmit(
+  targetUrl: string,
+  vault: unknown,
+  options: FillOptions & NavigateOptions & SubmitOptions = {},
+): Promise<SubmitFlowResult> {
+  const browser = await getBrowser();
+  const browserCtx = await browser.newContext({
+    userAgent:
+      "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36",
+    viewport: { width: 1280, height: 800 },
+  });
+  let page: Page | null = null;
+  let navResult: NavigateResult | undefined;
+  let fillResult: FillResult | undefined;
+  let stage: "navigate" | "fill" | "submit" = "navigate";
+
+  async function captureScreenshot(): Promise<Buffer | null> {
+    if (!page) return null;
+    try {
+      // fullPage:false keeps payload sane on long pages; the failure
+      // viewport almost always contains the relevant signal (captcha,
+      // validation message, blocked banner). type:"png" lets us upload
+      // straight to Storage with image/png content-type.
+      return await page.screenshot({ type: "png", fullPage: false });
+    } catch (err) {
+      logger.warn(
+        { err: err instanceof Error ? err.message : String(err) },
+        "playwright_failure_screenshot_capture_failed",
+      );
+      return null;
+    }
+  }
+
+  try {
+    page = await browserCtx.newPage();
+    const startedAt = Date.now();
+    const response = await page.goto(targetUrl, {
+      waitUntil: "domcontentloaded",
+      timeout: options.timeoutMs ?? 30_000,
+    });
+    navResult = {
+      finalUrl: page.url(),
+      title: await page.title().catch(() => ""),
+      statusCode: response?.status() ?? null,
+      loadMs: Date.now() - startedAt,
+    };
+
+    stage = "fill";
+    fillResult = await fillForm(page, vault, options);
+
+    stage = "submit";
+    const submitResult = await submit(page, options);
+    if (!submitResult.submitted) {
+      // Treat unconfirmed submits as failures so the queue row reflects
+      // reality. The button was clicked but no confirmation signal
+      // arrived within the window — most likely a captcha intercepted
+      // the click or validation rejected the form silently.
+      const screenshot = await captureScreenshot();
+      return {
+        ok: false,
+        error: `Submit confirmation timed out after click (button: ${submitResult.buttonLabel}).`,
+        stage: "submit",
+        screenshot,
+        navigate: navResult,
+        fill: fillResult,
+      };
+    }
+
+    return {
+      ok: true,
+      navigate: navResult,
+      fill: fillResult,
+      submit: submitResult,
+    };
+  } catch (err) {
+    const screenshot = await captureScreenshot();
+    const result: SubmitFlowResult = {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+      stage,
+      screenshot,
+    };
+    if (navResult) result.navigate = navResult;
+    if (fillResult) result.fill = fillResult;
+    return result;
+  } finally {
+    await browserCtx.close().catch(() => {});
+  }
 }
 
 // Navigate + fill in a single browser context. Splitting this out from
