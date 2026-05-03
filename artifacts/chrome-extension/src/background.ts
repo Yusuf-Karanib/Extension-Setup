@@ -3,6 +3,11 @@ const API_KEY_STORAGE = "openai_api_key";
 const PORT_NAME = "uv-ai-generate";
 const KEEPALIVE_ALARM = "uv-ai-keepalive";
 
+const SUPABASE_URL = (import.meta.env.VITE_SUPABASE_URL as string | undefined) ?? "";
+const SUPABASE_ANON_KEY =
+  (import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined) ?? "";
+const SUPABASE_SESSION_KEY = "supabase_session";
+
 interface GenerateRequest {
   type: "generate";
   label: string;
@@ -180,6 +185,121 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     });
   });
   return true; // keep the message channel open for async sendResponse
+});
+
+// --- Application tracking (Kanban) -----------------------------------------
+// Insert a new row into Supabase `applications` whenever a content script
+// detects a form submission on a target domain.
+
+type ApplicationDomain = "Job" | "Rental" | "Startup" | "Freelance";
+
+interface RecordApplicationRequest {
+  type: "RECORD_APPLICATION";
+  companyName: string;
+  domain: ApplicationDomain;
+  url: string;
+  pageTitle?: string;
+}
+
+interface RecordApplicationResponse {
+  ok: boolean;
+  id?: string;
+  error?: string;
+  skipped?: "no-supabase-config";
+}
+
+async function getSupabaseAuthToken(): Promise<string> {
+  // If the popup persists a Supabase session, prefer the user's access_token
+  // so the insert respects RLS. Otherwise fall back to the anon key.
+  try {
+    const stored = await chrome.storage.local.get([SUPABASE_SESSION_KEY]);
+    const session = stored[SUPABASE_SESSION_KEY] as
+      | { access_token?: string; expires_at?: number }
+      | undefined;
+    if (session?.access_token) {
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (!session.expires_at || session.expires_at > nowSec) {
+        return session.access_token;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return SUPABASE_ANON_KEY;
+}
+
+async function recordApplication(
+  req: RecordApplicationRequest,
+): Promise<RecordApplicationResponse> {
+  if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
+    return { ok: false, skipped: "no-supabase-config" };
+  }
+
+  const token = await getSupabaseAuthToken();
+
+  const payload = {
+    company_name: req.companyName.slice(0, 200),
+    domain: req.domain,
+    status: "Applied",
+    date_applied: new Date().toISOString().slice(0, 10),
+    url: req.url,
+    notes: req.pageTitle?.slice(0, 500) ?? null,
+  };
+
+  try {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/applications`, {
+      method: "POST",
+      headers: {
+        apikey: SUPABASE_ANON_KEY,
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+        Prefer: "return=representation",
+      },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      return {
+        ok: false,
+        error: `Supabase insert failed (${res.status}): ${text.slice(0, 240)}`,
+      };
+    }
+    const rows = (await res.json().catch(() => [])) as { id?: string }[];
+    return { ok: true, id: rows?.[0]?.id };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (
+    !message ||
+    (message as { type?: string }).type !== "RECORD_APPLICATION"
+  ) {
+    return false;
+  }
+  const req = message as RecordApplicationRequest;
+  if (
+    !req.companyName ||
+    !req.domain ||
+    !req.url ||
+    !["Job", "Rental", "Startup", "Freelance"].includes(req.domain)
+  ) {
+    sendResponse({ ok: false, error: "Invalid application payload" });
+    return false;
+  }
+  recordApplication(req)
+    .then(sendResponse)
+    .catch((err) => {
+      sendResponse({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+  return true;
 });
 
 // --- Streaming port handler (used by the in-page AI Generate button) -------
