@@ -2596,6 +2596,12 @@ import {
           // don't keep injecting characters into a field after the
           // user has revoked consent.
           abortAllTyping();
+          // Tear down the outreach panel: it must not remain visible
+          // (let alone callable) on a now-blacklisted host. Any
+          // in-flight FIND_CONTACTS/DRAFT_OUTREACH dispatches still
+          // running in the background SW will land on a no-op render
+          // path because we null out the body el here.
+          teardownOutreachPanel();
         } catch {
           // ignore — hiding is best-effort
         }
@@ -2634,6 +2640,10 @@ import {
     buildButton();
     buildAiButton();
     scanPage();
+    // Outreach panel: shown only on jobs/rentals/startups pages, dismissed
+    // per-host. Runs after scanPage so any DOM mutations from autofill
+    // can't race with our floating widget injection.
+    void setupOutreachPanel();
     // If the user already opted in earlier this session (e.g. they clicked
     // Autofill on page 1 of a Workday flow and the form just navigated to
     // page 2), silently fill the new page now without waiting for hover.
@@ -2656,6 +2666,719 @@ import {
     document.addEventListener("DOMContentLoaded", init, { once: true });
   } else {
     init();
+  }
+
+  // -------------------------------------------------------------------------
+  // Outreach panel — floating "Find Contact" widget
+  // -------------------------------------------------------------------------
+  //
+  // Lives in a CLOSED shadow root anchored at the bottom-right of the
+  // viewport. Only mounts when the page scrapes as a job/rental/startup
+  // listing; per-host dismissals persist in chrome.storage.local so a
+  // user who hides it on a given site stays hidden across reloads.
+  //
+  // Two RPCs to the background script:
+  //   FIND_CONTACTS  → AI-suggested decision-makers (names + roles)
+  //   DRAFT_OUTREACH → personalized cold-email draft for a chosen contact
+  //
+  // Both reuse the user's BYO OpenAI/Anthropic key already configured for
+  // the existing AI button — no new credentials, no new host permissions.
+
+  type OutreachContact = { name: string; role: string; rationale: string };
+  type OutreachDomainType = "Job" | "Rental" | "Startup";
+
+  type OutreachState =
+    | { kind: "idle" }
+    | { kind: "finding" }
+    | {
+        kind: "contacts";
+        contacts: OutreachContact[];
+        searchUrl?: string;
+      }
+    | {
+        kind: "drafting";
+        contact: OutreachContact;
+        contacts: OutreachContact[];
+        searchUrl?: string;
+      }
+    | {
+        kind: "draft";
+        contact: OutreachContact;
+        contacts: OutreachContact[];
+        searchUrl?: string;
+        text: string;
+      }
+    | {
+        kind: "error";
+        message: string;
+        searchUrl?: string;
+        contacts?: OutreachContact[];
+      };
+
+  const OUTREACH_DISMISSED_KEY = "uv_outreach_dismissed_hosts";
+  let outreachHostEl: HTMLDivElement | null = null;
+  let outreachShadow: ShadowRoot | null = null;
+  let outreachBodyEl: HTMLDivElement | null = null;
+  let outreachCollapsed = true;
+  let outreachState: OutreachState = { kind: "idle" };
+  let outreachDomainType: OutreachDomainType = "Job";
+  let outreachOrgHint = "";
+
+  function escapeHtml(s: string): string {
+    return s.replace(
+      /[&<>"']/g,
+      (c) =>
+        ({
+          "&": "&amp;",
+          "<": "&lt;",
+          ">": "&gt;",
+          '"': "&quot;",
+          "'": "&#39;",
+        })[c] ?? c,
+    );
+  }
+
+  async function isOutreachDismissed(host: string): Promise<boolean> {
+    try {
+      const stored = await chrome.storage.local.get([OUTREACH_DISMISSED_KEY]);
+      const list = stored[OUTREACH_DISMISSED_KEY];
+      return Array.isArray(list) && list.includes(host);
+    } catch {
+      return false;
+    }
+  }
+
+  async function markOutreachDismissed(host: string): Promise<void> {
+    try {
+      const stored = await chrome.storage.local.get([OUTREACH_DISMISSED_KEY]);
+      const prev = stored[OUTREACH_DISMISSED_KEY];
+      const list = Array.isArray(prev) ? (prev as string[]) : [];
+      if (!list.includes(host)) list.push(host);
+      await chrome.storage.local.set({ [OUTREACH_DISMISSED_KEY]: list });
+    } catch {
+      // ignore
+    }
+  }
+
+  function buildCurrentRequirementsText(): string | undefined {
+    try {
+      const scraped = scrapePage();
+      const text = scraped.requirementsText;
+      return typeof text === "string" && text.trim() ? text : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async function setupOutreachPanel(): Promise<void> {
+    // Privacy gate: never show on blacklisted hosts. The init() flow
+    // bails before calling us when extensionDisabled is true, but
+    // double-check in case applyPrivacy flips later.
+    if (!privacyLoaded || extensionDisabled) return;
+    if (outreachHostEl) return;
+
+    let scraped: ReturnType<typeof scrapePage>;
+    try {
+      scraped = scrapePage();
+    } catch {
+      return;
+    }
+    const domainType: OutreachDomainType | null =
+      scraped.category === "jobs"
+        ? "Job"
+        : scraped.category === "rentals"
+          ? "Rental"
+          : scraped.category === "startups"
+            ? "Startup"
+            : null;
+    if (!domainType) return;
+
+    const dismissed = await isOutreachDismissed(location.host);
+    if (dismissed) return;
+
+    // Re-check privacy state AFTER the async dismissal lookup. If the
+    // user blacklisted this host while we were awaiting storage, we
+    // must not inject the panel.
+    if (!privacyLoaded || extensionDisabled) return;
+
+    outreachDomainType = domainType;
+    outreachOrgHint = extractCompanyOrPropertyName(domainType);
+
+    // Closed shadow root — page scripts can see the host element but
+    // can't read our DOM/styles via .shadowRoot, matching the ghost
+    // overlay's privacy posture.
+    outreachHostEl = document.createElement("div");
+    outreachHostEl.id = "uv-outreach-host";
+    outreachHostEl.style.cssText =
+      "all: initial; position: fixed; bottom: 16px; right: 16px; z-index: 2147483646;";
+    outreachShadow = outreachHostEl.attachShadow({ mode: "closed" });
+
+    const style = document.createElement("style");
+    style.textContent = `
+      :host { all: initial; }
+      .uv-outreach {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        color: #1f2937;
+        font-size: 13px;
+        line-height: 1.4;
+      }
+      .uv-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        background: linear-gradient(135deg, #6366f1 0%, #8b5cf6 100%);
+        color: #fff;
+        border: none;
+        border-radius: 999px;
+        padding: 8px 14px;
+        font-weight: 600;
+        font-size: 13px;
+        box-shadow: 0 4px 12px rgba(99, 102, 241, 0.35);
+        cursor: pointer;
+      }
+      .uv-pill:hover { filter: brightness(1.05); }
+      .uv-pill svg { width: 14px; height: 14px; }
+      .uv-panel {
+        background: #fff;
+        border: 1px solid #e5e7eb;
+        border-radius: 12px;
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.18);
+        width: 340px;
+        max-height: 520px;
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+      }
+      .uv-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 10px 12px;
+        background: linear-gradient(135deg, #6366f1 0%, #8b5cf6 100%);
+        color: #fff;
+      }
+      .uv-head-title { font-weight: 600; font-size: 13px; display: flex; gap: 6px; align-items: center; }
+      .uv-head-actions { display: flex; gap: 4px; }
+      .uv-icon-btn {
+        all: unset;
+        cursor: pointer;
+        width: 24px;
+        height: 24px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        border-radius: 6px;
+        color: #fff;
+        opacity: 0.85;
+      }
+      .uv-icon-btn:hover { background: rgba(255,255,255,0.18); opacity: 1; }
+      .uv-body { padding: 12px; overflow-y: auto; }
+      .uv-org { font-size: 12px; color: #6b7280; margin-bottom: 10px; }
+      .uv-org strong { color: #111827; }
+      .uv-primary {
+        all: unset;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        width: 100%;
+        background: linear-gradient(135deg, #6366f1 0%, #8b5cf6 100%);
+        color: #fff;
+        border-radius: 8px;
+        padding: 9px 12px;
+        font-weight: 600;
+        cursor: pointer;
+        box-sizing: border-box;
+      }
+      .uv-primary[disabled] { opacity: 0.6; cursor: not-allowed; }
+      .uv-primary:hover:not([disabled]) { filter: brightness(1.05); }
+      .uv-secondary {
+        all: unset;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 4px;
+        background: #f3f4f6;
+        color: #374151;
+        border-radius: 6px;
+        padding: 6px 10px;
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+        box-sizing: border-box;
+      }
+      .uv-secondary:hover { background: #e5e7eb; }
+      .uv-link {
+        color: #6366f1;
+        text-decoration: none;
+        font-size: 12px;
+        font-weight: 500;
+      }
+      .uv-link:hover { text-decoration: underline; }
+      .uv-card {
+        border: 1px solid #e5e7eb;
+        border-radius: 8px;
+        padding: 10px;
+        margin-bottom: 8px;
+        background: #fafafa;
+      }
+      .uv-card-name { font-weight: 600; font-size: 13px; color: #111827; }
+      .uv-card-role { font-size: 12px; color: #4b5563; margin-top: 2px; }
+      .uv-card-rationale { font-size: 11px; color: #6b7280; margin-top: 6px; line-height: 1.4; }
+      .uv-card-actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+      .uv-spinner {
+        width: 14px; height: 14px;
+        border: 2px solid rgba(255,255,255,0.4);
+        border-top-color: #fff;
+        border-radius: 50%;
+        animation: uv-spin 0.7s linear infinite;
+        display: inline-block;
+      }
+      @keyframes uv-spin { to { transform: rotate(360deg); } }
+      .uv-error {
+        background: #fef2f2;
+        border: 1px solid #fecaca;
+        color: #991b1b;
+        border-radius: 6px;
+        padding: 8px 10px;
+        font-size: 12px;
+        margin-bottom: 8px;
+      }
+      .uv-disclaimer {
+        font-size: 11px;
+        color: #6b7280;
+        margin-top: 8px;
+        padding: 6px 8px;
+        background: #fef3c7;
+        border-radius: 6px;
+        border: 1px solid #fde68a;
+      }
+      .uv-textarea {
+        all: unset;
+        display: block;
+        box-sizing: border-box;
+        width: 100%;
+        min-height: 140px;
+        padding: 10px;
+        border: 1px solid #d1d5db;
+        border-radius: 8px;
+        font-family: inherit;
+        font-size: 12px;
+        line-height: 1.5;
+        color: #111827;
+        background: #fff;
+        white-space: pre-wrap;
+        resize: vertical;
+      }
+      .uv-row { display: flex; gap: 6px; margin-top: 8px; }
+      .uv-row > * { flex: 1; }
+    `;
+    outreachShadow.appendChild(style);
+
+    const root = document.createElement("div");
+    root.className = "uv-outreach";
+    outreachShadow.appendChild(root);
+
+    outreachBodyEl = root;
+    renderOutreach();
+
+    document.documentElement.appendChild(outreachHostEl);
+  }
+
+  function renderOutreach(): void {
+    if (!outreachBodyEl) return;
+    if (outreachCollapsed) {
+      outreachBodyEl.innerHTML = `
+        <button class="uv-pill" type="button" data-action="expand" aria-label="Find a contact for this listing">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/>
+            <circle cx="8.5" cy="7" r="4"/>
+            <line x1="20" y1="8" x2="20" y2="14"/>
+            <line x1="23" y1="11" x2="17" y2="11"/>
+          </svg>
+          Find contact
+        </button>
+      `;
+      const expandBtn = outreachBodyEl.querySelector(
+        '[data-action="expand"]',
+      ) as HTMLButtonElement | null;
+      expandBtn?.addEventListener("click", () => {
+        outreachCollapsed = false;
+        renderOutreach();
+      });
+      return;
+    }
+
+    const head = `
+      <div class="uv-head">
+        <div class="uv-head-title">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/>
+            <circle cx="8.5" cy="7" r="4"/>
+          </svg>
+          Outreach
+        </div>
+        <div class="uv-head-actions">
+          <button class="uv-icon-btn" type="button" data-action="collapse" aria-label="Minimize">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          </button>
+          <button class="uv-icon-btn" type="button" data-action="dismiss" aria-label="Dismiss for this site">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+          </button>
+        </div>
+      </div>
+    `;
+
+    const orgLine = `<div class="uv-org">For <strong>${escapeHtml(outreachOrgHint || location.hostname)}</strong></div>`;
+
+    let body = "";
+    switch (outreachState.kind) {
+      case "idle":
+        body = `
+          ${orgLine}
+          <button class="uv-primary" type="button" data-action="find">Find Contacts</button>
+          <div class="uv-disclaimer">
+            We use AI to suggest likely decision-makers. Always verify on LinkedIn before reaching out.
+          </div>
+        `;
+        break;
+      case "finding":
+        body = `
+          ${orgLine}
+          <button class="uv-primary" type="button" disabled>
+            <span class="uv-spinner"></span>Searching for contacts…
+          </button>
+        `;
+        break;
+      case "contacts": {
+        const cards = outreachState.contacts
+          .map(
+            (c, i) => `
+              <div class="uv-card" data-contact-index="${i}">
+                <div class="uv-card-name">${escapeHtml(c.name)}</div>
+                <div class="uv-card-role">${escapeHtml(c.role)}</div>
+                ${c.rationale ? `<div class="uv-card-rationale">${escapeHtml(c.rationale)}</div>` : ""}
+                <div class="uv-card-actions">
+                  <button class="uv-secondary" type="button" data-action="draft" data-contact-index="${i}">Draft Message</button>
+                  <a class="uv-link" target="_blank" rel="noopener noreferrer" href="${buildLinkedInSearch(c)}">LinkedIn ↗</a>
+                </div>
+              </div>
+            `,
+          )
+          .join("");
+        const verifyLink = outreachState.searchUrl
+          ? `<a class="uv-link" target="_blank" rel="noopener noreferrer" href="${escapeHtml(outreachState.searchUrl)}">Verify with Google ↗</a>`
+          : "";
+        body = `
+          ${orgLine}
+          ${cards}
+          <div class="uv-row">
+            <button class="uv-secondary" type="button" data-action="find">Refresh</button>
+            ${verifyLink ? `<span style="display:flex;align-items:center;justify-content:center;">${verifyLink}</span>` : ""}
+          </div>
+          <div class="uv-disclaimer">AI-generated guesses. Always verify before sending.</div>
+        `;
+        break;
+      }
+      case "drafting":
+        body = `
+          ${orgLine}
+          <div class="uv-card">
+            <div class="uv-card-name">${escapeHtml(outreachState.contact.name)}</div>
+            <div class="uv-card-role">${escapeHtml(outreachState.contact.role)}</div>
+          </div>
+          <button class="uv-primary" type="button" disabled>
+            <span class="uv-spinner"></span>Drafting message…
+          </button>
+        `;
+        break;
+      case "draft":
+        body = `
+          ${orgLine}
+          <div class="uv-card">
+            <div class="uv-card-name">${escapeHtml(outreachState.contact.name)}</div>
+            <div class="uv-card-role">${escapeHtml(outreachState.contact.role)}</div>
+          </div>
+          <textarea class="uv-textarea" data-role="draft-text">${escapeHtml(outreachState.text)}</textarea>
+          <div class="uv-row">
+            <button class="uv-secondary" type="button" data-action="copy">Copy</button>
+            <button class="uv-secondary" type="button" data-action="regenerate">Regenerate</button>
+            <button class="uv-secondary" type="button" data-action="back">Back</button>
+          </div>
+        `;
+        break;
+      case "error":
+        body = `
+          ${orgLine}
+          <div class="uv-error">${escapeHtml(outreachState.message)}</div>
+          ${
+            outreachState.searchUrl
+              ? `<a class="uv-link" target="_blank" rel="noopener noreferrer" href="${escapeHtml(outreachState.searchUrl)}">Search Google manually ↗</a>`
+              : ""
+          }
+          <div class="uv-row">
+            <button class="uv-secondary" type="button" data-action="find">Try again</button>
+            ${
+              outreachState.contacts && outreachState.contacts.length > 0
+                ? `<button class="uv-secondary" type="button" data-action="back-contacts">Back</button>`
+                : ""
+            }
+          </div>
+        `;
+        break;
+    }
+
+    outreachBodyEl.innerHTML = `<div class="uv-panel">${head}<div class="uv-body">${body}</div></div>`;
+    bindOutreachActions();
+  }
+
+  function buildLinkedInSearch(c: OutreachContact): string {
+    const q =
+      c.name && !/^unknown/i.test(c.name)
+        ? `${c.name} ${outreachOrgHint}`
+        : `${c.role} ${outreachOrgHint}`;
+    return `https://www.linkedin.com/search/results/people/?keywords=${encodeURIComponent(q)}`;
+  }
+
+  function bindOutreachActions(): void {
+    if (!outreachBodyEl) return;
+    outreachBodyEl
+      .querySelectorAll<HTMLElement>("[data-action]")
+      .forEach((el) => {
+        el.addEventListener("click", (e) => {
+          const action = (e.currentTarget as HTMLElement).dataset.action;
+          const idxStr = (e.currentTarget as HTMLElement).dataset.contactIndex;
+          const idx = idxStr !== undefined ? Number(idxStr) : -1;
+          handleOutreachAction(action ?? "", idx);
+        });
+      });
+  }
+
+  function teardownOutreachPanel(): void {
+    try {
+      outreachHostEl?.remove();
+    } catch {
+      // ignore
+    }
+    outreachHostEl = null;
+    outreachShadow = null;
+    outreachBodyEl = null;
+    outreachState = { kind: "idle" };
+    outreachCollapsed = true;
+  }
+
+  function isOutreachAllowed(): boolean {
+    return privacyLoaded && !extensionDisabled;
+  }
+
+  async function handleOutreachAction(
+    action: string,
+    contactIndex: number,
+  ): Promise<void> {
+    // Continuous privacy gate: even after the panel is mounted, every
+    // user action must re-check the blacklist. Without this, a user
+    // who blacklists the host with the panel open could still trigger
+    // an LLM call by clicking Find Contacts / Draft Message before
+    // watchPrivacy's teardown runs.
+    if (!isOutreachAllowed() && action !== "dismiss" && action !== "collapse") {
+      teardownOutreachPanel();
+      return;
+    }
+    switch (action) {
+      case "collapse":
+        outreachCollapsed = true;
+        renderOutreach();
+        return;
+      case "dismiss":
+        await markOutreachDismissed(location.host);
+        outreachHostEl?.remove();
+        outreachHostEl = null;
+        outreachShadow = null;
+        outreachBodyEl = null;
+        return;
+      case "find":
+        await runFindContacts();
+        return;
+      case "draft": {
+        const list =
+          outreachState.kind === "contacts" ||
+          outreachState.kind === "draft" ||
+          outreachState.kind === "drafting"
+            ? outreachState.contacts
+            : [];
+        const contact = list[contactIndex];
+        if (!contact) return;
+        await runDraftOutreach(contact);
+        return;
+      }
+      case "regenerate":
+        if (outreachState.kind === "draft") {
+          await runDraftOutreach(outreachState.contact);
+        }
+        return;
+      case "back":
+        if (outreachState.kind === "draft") {
+          outreachState = {
+            kind: "contacts",
+            contacts: outreachState.contacts,
+            searchUrl: outreachState.searchUrl,
+          };
+          renderOutreach();
+        }
+        return;
+      case "back-contacts":
+        if (
+          outreachState.kind === "error" &&
+          outreachState.contacts &&
+          outreachState.contacts.length > 0
+        ) {
+          outreachState = {
+            kind: "contacts",
+            contacts: outreachState.contacts,
+            searchUrl: outreachState.searchUrl,
+          };
+          renderOutreach();
+        }
+        return;
+      case "copy":
+        if (outreachState.kind === "draft" && outreachBodyEl) {
+          // Read from the textarea so any user edits are copied.
+          const ta = outreachBodyEl.querySelector(
+            '[data-role="draft-text"]',
+          ) as HTMLTextAreaElement | null;
+          const text = ta?.value ?? outreachState.text;
+          try {
+            await navigator.clipboard.writeText(text);
+            flashCopied();
+          } catch {
+            // Fallback: select + execCommand for restricted contexts.
+            try {
+              ta?.select();
+              document.execCommand("copy");
+              flashCopied();
+            } catch {
+              // ignore
+            }
+          }
+        }
+        return;
+    }
+  }
+
+  function flashCopied(): void {
+    if (!outreachBodyEl) return;
+    const btn = outreachBodyEl.querySelector(
+      '[data-action="copy"]',
+    ) as HTMLButtonElement | null;
+    if (!btn) return;
+    const original = btn.textContent;
+    btn.textContent = "Copied!";
+    setTimeout(() => {
+      if (btn) btn.textContent = original;
+    }, 1200);
+  }
+
+  async function runFindContacts(): Promise<void> {
+    if (!isOutreachAllowed()) {
+      teardownOutreachPanel();
+      return;
+    }
+    outreachState = { kind: "finding" };
+    renderOutreach();
+    try {
+      const response: {
+        ok: boolean;
+        contacts?: OutreachContact[];
+        searchUrl?: string;
+        error?: string;
+      } = await chrome.runtime.sendMessage({
+        type: "FIND_CONTACTS",
+        orgHint: outreachOrgHint || location.hostname,
+        pageUrl: location.href,
+        pageTitle: document.title,
+        domainType: outreachDomainType,
+        requirementsText: buildCurrentRequirementsText(),
+      });
+      if (!response?.ok || !response.contacts) {
+        outreachState = {
+          kind: "error",
+          message: response?.error || "Couldn't find contacts.",
+          searchUrl: response?.searchUrl,
+        };
+      } else {
+        outreachState = {
+          kind: "contacts",
+          contacts: response.contacts,
+          searchUrl: response.searchUrl,
+        };
+      }
+    } catch (err) {
+      outreachState = {
+        kind: "error",
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
+    renderOutreach();
+  }
+
+  async function runDraftOutreach(contact: OutreachContact): Promise<void> {
+    if (!isOutreachAllowed()) {
+      teardownOutreachPanel();
+      return;
+    }
+    const carry =
+      outreachState.kind === "contacts" ||
+      outreachState.kind === "drafting" ||
+      outreachState.kind === "draft"
+        ? {
+            contacts: outreachState.contacts,
+            searchUrl: outreachState.searchUrl,
+          }
+        : { contacts: [contact] as OutreachContact[], searchUrl: undefined };
+    outreachState = {
+      kind: "drafting",
+      contact,
+      contacts: carry.contacts,
+      searchUrl: carry.searchUrl,
+    };
+    renderOutreach();
+    try {
+      const response: { ok: boolean; text?: string; error?: string } =
+        await chrome.runtime.sendMessage({
+          type: "DRAFT_OUTREACH",
+          contactName: contact.name,
+          contactRole: contact.role,
+          orgHint: outreachOrgHint || location.hostname,
+          pageUrl: location.href,
+          pageTitle: document.title,
+          domainType: outreachDomainType,
+          requirementsText: buildCurrentRequirementsText(),
+        });
+      if (!response?.ok || !response.text) {
+        outreachState = {
+          kind: "error",
+          message: response?.error || "Couldn't draft a message.",
+          contacts: carry.contacts,
+          searchUrl: carry.searchUrl,
+        };
+      } else {
+        outreachState = {
+          kind: "draft",
+          contact,
+          contacts: carry.contacts,
+          searchUrl: carry.searchUrl,
+          text: response.text,
+        };
+      }
+    } catch (err) {
+      outreachState = {
+        kind: "error",
+        message: err instanceof Error ? err.message : String(err),
+        contacts: carry.contacts,
+        searchUrl: carry.searchUrl,
+      };
+    }
+    renderOutreach();
   }
 
   // -------------------------------------------------------------------------
