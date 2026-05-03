@@ -13,6 +13,14 @@ export interface ScrapedPage {
   url: string;
   title: string;
   textSample: string;
+  // Concatenated text of the Requirements / Qualifications / Description /
+  // Responsibilities sections, when the content script could find them as
+  // distinct sections in the DOM. We surface this so the popup's skill
+  // matcher can weight keywords that appear inside the actual requirements
+  // block (rather than ones mentioned elsewhere on the page — nav, related
+  // jobs, footer boilerplate). Falls back to the full page text when no
+  // requirements section was identifiable.
+  requirementsText?: string;
 
   // Jobs
   salary?: SalaryRange;

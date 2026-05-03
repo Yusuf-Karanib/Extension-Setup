@@ -2730,6 +2730,112 @@ import {
     return (document.body?.textContent || "").replace(/\s+/g, " ").trim();
   }
 
+  // Heading patterns that mark the top of a Requirements / Qualifications /
+  // Description / Responsibilities section on a typical job listing. We
+  // intentionally include short forms ("Skills", "Must have") and the
+  // common phrasings used by Greenhouse/Lever/Workday/LinkedIn templates.
+  // Length-gated to avoid matching prose that happens to contain the word
+  // "requirements" mid-paragraph.
+  const REQUIREMENTS_HEADING_RE =
+    /^\s*(?:requirements?|required(?:\s+qualifications?)?|qualifications?|minimum\s+qualifications?|preferred\s+qualifications?|must[\s-]?haves?|nice[\s-]?to[\s-]?haves?|what\s+(?:you'?ll?|you\s+will)\s+(?:need|do|bring)|what\s+we'?re?\s+looking\s+for|responsibilit(?:y|ies)|skills(?:\s+(?:required|needed))?|(?:job\s+)?description|about\s+(?:the\s+)?role|the\s+role|your\s+role)\s*[:.]?\s*$/i;
+
+  // Selectors that commonly host a section heading. We include semantic
+  // headings (h1-h6, dt) and the ad-hoc div/span "headings" that ATS
+  // templates ship — they're nearly always short, bold, and standalone.
+  const HEADING_SELECTOR =
+    "h1,h2,h3,h4,h5,h6,dt,strong,b,div[class*='heading' i],div[class*='title' i],span[class*='heading' i],span[class*='title' i]";
+
+  /** Find Requirements / Description / Responsibilities sections in the DOM
+   *  and return their concatenated text. Walks each matching heading's
+   *  following siblings until the next heading-like element, gathering up
+   *  to ~4KB per section. Returns null when no recognizable section was
+   *  found, so the caller can fall back to the full page text. */
+  function extractRequirementsText(): string | null {
+    const root =
+      document.querySelector("main") ??
+      document.querySelector("[role='main']") ??
+      document.querySelector("article") ??
+      document.body;
+    if (!root) return null;
+
+    const headings = Array.from(root.querySelectorAll(HEADING_SELECTOR));
+    const sections: string[] = [];
+    const seen = new WeakSet<Element>();
+
+    for (const h of headings) {
+      const headingText = (h.textContent || "").replace(/\s+/g, " ").trim();
+      // Skip empty, oversized (likely a paragraph, not a heading), or
+      // already-collected nodes.
+      if (!headingText || headingText.length > 80) continue;
+      if (!REQUIREMENTS_HEADING_RE.test(headingText)) continue;
+      if (seen.has(h)) continue;
+      seen.add(h);
+
+      const parts: string[] = [];
+      let collected = 0;
+
+      // Walk siblings of the heading. If the heading is a strong/b/span
+      // wrapped inside a paragraph, we walk siblings of the wrapping
+      // block-level ancestor instead so we collect the actual content
+      // that follows the visual heading.
+      const walkRoot =
+        h.tagName === "STRONG" || h.tagName === "B" || h.tagName === "SPAN"
+          ? (h.closest("p,div,li,header") ?? h)
+          : h;
+
+      // Same-block trailing text. For `<p><strong>Requirements:</strong>
+      // 5+ years JS</p>`, walkRoot is the <p> and its content includes
+      // the inline heading + the actual requirement; without this we'd
+      // skip straight to the next <p> and miss the requirement entirely.
+      // We strip the heading prefix and any leading separator (`: . - –
+      // —`) so the remainder is the body of the section, not a duplicate
+      // of the heading word.
+      if (walkRoot !== h) {
+        const blockText = (walkRoot.textContent || "")
+          .replace(/\s+/g, " ")
+          .trim();
+        const remainder = blockText.startsWith(headingText)
+          ? blockText
+              .slice(headingText.length)
+              .replace(/^[\s:.\-–—]+/, "")
+              .trim()
+          : blockText;
+        if (remainder && remainder.length > 0 && remainder !== headingText) {
+          parts.push(remainder);
+          collected += remainder.length;
+        }
+      }
+
+      let n: Element | null = walkRoot.nextElementSibling;
+      while (n && collected < 4000) {
+        // Stop when we hit the next heading-class element so we don't
+        // bleed across sections.
+        if (
+          /^H[1-6]$/.test(n.tagName) ||
+          (n.matches(HEADING_SELECTOR) &&
+            REQUIREMENTS_HEADING_RE.test(
+              (n.textContent || "").replace(/\s+/g, " ").trim(),
+            ))
+        ) {
+          break;
+        }
+        const t = (n.textContent || "").replace(/\s+/g, " ").trim();
+        if (t) {
+          parts.push(t);
+          collected += t.length;
+        }
+        n = n.nextElementSibling;
+      }
+
+      if (parts.length > 0) {
+        sections.push(`${headingText}\n${parts.join("\n")}`);
+      }
+    }
+
+    if (sections.length === 0) return null;
+    return sections.join("\n\n").slice(0, 8_000);
+  }
+
   function scrapePage(): ScrapedPage {
     const text = getMainText();
     const truncated = text.slice(0, 20_000);
@@ -2739,17 +2845,30 @@ import {
         ? vault.jobs.skills
         : undefined;
 
+    // Targeted Requirements/Description scrape. When found, it's the
+    // preferred source for skill matching — keywords that appear in the
+    // actual requirements list reflect what the listing wants, while
+    // skills mentioned in unrelated nav/footer/related-jobs blocks are
+    // noise. We fall back to the full main text when no recognizable
+    // section was identifiable (older templates, custom layouts).
+    const requirementsText = extractRequirementsText();
+    const skillSource =
+      requirementsText && requirementsText.length > 100
+        ? requirementsText
+        : truncated;
+
     const scraped: ScrapedPage = {
       category,
       url: location.href,
       title: document.title,
       textSample: truncated.slice(0, 600),
+      requirementsText: requirementsText ?? undefined,
     };
 
     if (category === "jobs") {
       scraped.salary = extractSalary(truncated);
-      scraped.yearsRequired = extractYearsRequired(truncated);
-      scraped.skills = extractSkills(truncated, vaultSkillsHint);
+      scraped.yearsRequired = extractYearsRequired(skillSource);
+      scraped.skills = extractSkills(skillSource, vaultSkillsHint);
       scraped.requiresUSAuth = extractRequiresUSAuth(truncated);
       scraped.noVisaSponsorship = extractNoVisaSponsorship(truncated);
       scraped.remote = extractRemote(truncated);
@@ -2764,7 +2883,7 @@ import {
     } else {
       // Try to extract anything useful even when category is unknown
       scraped.salary = extractSalary(truncated);
-      scraped.skills = extractSkills(truncated, vaultSkillsHint);
+      scraped.skills = extractSkills(skillSource, vaultSkillsHint);
     }
 
     return scraped;
