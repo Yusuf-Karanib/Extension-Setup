@@ -131,21 +131,20 @@ serve(async (req) => {
 
   let workerRes: Response;
   try {
-    workerRes = await fetch(`${workerUrl.replace(/\/+$/, "")}/api/mass-submit`, {
+    // Dispatch to the per-row /api/process endpoint. That endpoint owns the
+    // server-side vault lookup (by user_id) and the Playwright + stealth
+    // navigation, which closes the previous "vault payload delivery" gap.
+    // Queue metadata (queue_id, domain_type) is included so the worker can
+    // correlate logs back to the originating row.
+    workerRes = await fetch(`${workerUrl.replace(/\/+$/, "")}/api/process`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         ...(workerToken ? { Authorization: `Bearer ${workerToken}` } : {}),
       },
       body: JSON.stringify({
-        // The worker treats `vaultId` as the dedupe / lookup key. We forward
-        // an empty `vault` object — per the queue contract this function only
-        // ships target_url + user_id; the worker will navigate and tag inputs
-        // but won't fill anything until a vault-fetch path is added (see
-        // supabase/README.md "Open follow-up").
-        vaultId: dbRow.user_id,
-        vault: {},
-        urls: [dbRow.target_url],
+        target_url: dbRow.target_url,
+        user_id: dbRow.user_id,
         meta: {
           queue_id: dbRow.id,
           domain_type: dbRow.domain_type,
@@ -170,9 +169,9 @@ serve(async (req) => {
     return json({ error: `Worker rejected (${workerRes.status})` }, 502);
   }
 
-  let workerJob: any = null;
+  let workerAck: any = null;
   try {
-    workerJob = await workerRes.json();
+    workerAck = await workerRes.json();
   } catch {
     // ignore; worker may return empty body
   }
@@ -180,11 +179,11 @@ serve(async (req) => {
     logs: appendLog(
       undefined,
       "info",
-      `Worker accepted job ${workerJob?.job?.id ?? "(unknown id)"}`,
+      `Worker accepted /api/process for ${workerAck?.target_url ?? dbRow.target_url}`,
     ),
   });
 
-  return json({ ok: true, worker_job_id: workerJob?.job?.id ?? null }, 200);
+  return json({ ok: true, accepted: workerAck?.accepted ?? true }, 200);
 });
 
 // ---------------------------------------------------------------------------

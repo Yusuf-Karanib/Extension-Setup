@@ -14,6 +14,8 @@
 //      many mass-submit jobs can run end-to-end at once so a burst of
 //      POSTs can't exhaust the shared puppeteer browser or RAM.
 
+import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
 import type { NextFunction, Request, Response } from "express";
 
 export function requireBearer(
@@ -75,6 +77,66 @@ export function isSafeTargetUrl(raw: string): boolean {
   if (!host) return false;
   for (const re of PRIVATE_HOST_REGEXES) {
     if (re.test(host)) return false;
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// SSRF: deeper async check.
+//
+// `isSafeTargetUrl` is a cheap regex-based pre-flight gate against literal
+// hostnames in the blocklist. It does not catch:
+//   - hostnames whose DNS A/AAAA records point inside private ranges
+//     (DNS rebinding, internal DNS pointing at RFC1918, etc.)
+//   - IP literals in non-canonical encodings (octal, hex, decimal-uint32)
+//     that browsers happily resolve to loopback/private space.
+//
+// `assertSafeTargetUrlAsync` closes both gaps. Every navigation entry point
+// (routes/process.ts, lib/worker.ts) calls this *immediately before*
+// dispatching the URL to the headless browser. There is still a small TOCTOU
+// window (DNS could change between resolution and navigation) — that is an
+// accepted residual risk for v0; the next step would be to pin the resolved
+// IP and have the headless browser connect to that IP with a Host header.
+// ---------------------------------------------------------------------------
+const IPISH_HOST_RE = /^[0-9a-fA-FxX:.\[\]]+$/;
+
+export async function assertSafeTargetUrlAsync(raw: string): Promise<void> {
+  if (!isSafeTargetUrl(raw)) {
+    throw new Error("URL failed safety pre-check (protocol or blocklist).");
+  }
+  const host = new URL(raw).hostname;
+
+  // Reject IP-literal-looking hostnames that aren't canonical IPv4/IPv6.
+  // E.g. http://0177.0.0.1, http://0x7f000001, http://2130706433 — all
+  // resolve to 127.0.0.1 in many stacks but bypass a regex blocklist.
+  if (IPISH_HOST_RE.test(host) && isIP(host) === 0) {
+    throw new Error(`Non-canonical IP literal hostname rejected: ${host}`);
+  }
+
+  // Resolve and check every address. `lookup` returns A and/or AAAA depending
+  // on system config; passing all:true avoids picking up only one family.
+  let addresses: { address: string; family: number }[];
+  try {
+    addresses = await lookup(host, { all: true });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`DNS lookup failed for ${host}: ${msg}`);
+  }
+  if (addresses.length === 0) {
+    throw new Error(`DNS lookup returned no addresses for ${host}.`);
+  }
+  for (const a of addresses) {
+    if (!isPublicIp(a.address)) {
+      throw new Error(
+        `Hostname ${host} resolves to non-public address ${a.address}.`,
+      );
+    }
+  }
+}
+
+function isPublicIp(addr: string): boolean {
+  for (const re of PRIVATE_HOST_REGEXES) {
+    if (re.test(addr)) return false;
   }
   return true;
 }

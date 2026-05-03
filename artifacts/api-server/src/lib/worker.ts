@@ -13,6 +13,7 @@ import {
   type FormFieldDescriptor,
 } from "./fieldMapper";
 import { logger } from "./logger";
+import { assertSafeTargetUrlAsync } from "./security";
 
 let browserPromise: Promise<Browser> | null = null;
 
@@ -76,6 +77,9 @@ export async function runJobUrl(
   openaiKey?: string,
 ): Promise<JobUrlOutcome> {
   const flat = flattenVault(vault);
+  // Deep SSRF check before launching a browser tab. Catches DNS-rebinding
+  // and non-canonical IP literals that the synchronous URL gate misses.
+  await assertSafeTargetUrlAsync(url);
   const browser = await getBrowser();
   const page = await browser.newPage();
   try {
