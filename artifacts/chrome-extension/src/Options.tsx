@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   DEFAULT_DATA,
   STORAGE_KEY,
@@ -9,10 +9,13 @@ import {
   type VaultData,
 } from "./lib/vault";
 import {
+  genPersonaId,
   getActivePersona,
   loadPersonaState,
   savePersonaState,
   updateActivePersonaData,
+  type Persona,
+  type PersonaState,
 } from "./lib/personas";
 import {
   DEFAULT_PRIVACY,
@@ -21,6 +24,7 @@ import {
   SENSITIVE_LABELS,
   loadPrivacySettings,
   normalizeDomain,
+  parsePrivacy,
   savePrivacySettings,
   type PrivacySettings,
   type SensitiveCategory,
@@ -140,9 +144,444 @@ export default function Options() {
         <ApiKeysPanel />
         <VaultEditorPanel />
         <PrivacyPanel />
+        <DataPortabilityPanel />
       </div>
     </div>
   );
+}
+
+// ---------------------------------------------------------------------------
+// Export / Import panel — full data portability
+// ---------------------------------------------------------------------------
+
+const EXPORT_FORMAT = "universal-vault-export";
+const EXPORT_VERSION = 1;
+
+interface VaultExportBundle {
+  format: typeof EXPORT_FORMAT;
+  version: number;
+  exportedAt: string;
+  personas: PersonaState;
+  privacy: PrivacySettings;
+}
+
+interface ImportResult {
+  state: PersonaState;
+  privacy: PrivacySettings | null;
+  source: "bundle" | "personaState" | "vaultData";
+  personaCount: number;
+}
+
+/** Defensive importer. Accepts THREE shapes:
+ *
+ *  1. Full export bundle (`{ format: "universal-vault-export", personas, privacy }`)
+ *     — the canonical shape produced by Export.
+ *  2. Bare PersonaState (`{ personas: [...], activePersonaId }`) — useful
+ *     when the user hand-edits an export to e.g. drop a single persona.
+ *  3. Bare VaultData (`{ jobs, rentals, startups, freelance }`) — the
+ *     legacy single-vault shape and what the "Edit raw JSON" textarea
+ *     produces. Wrapped into a single "Imported" persona.
+ *
+ *  Anything else is rejected with a precise error message so the user
+ *  knows why the file didn't load. */
+function parseImportFile(raw: unknown): ImportResult {
+  if (!raw || typeof raw !== "object") {
+    throw new Error("File is not a JSON object.");
+  }
+  const obj = raw as Record<string, unknown>;
+
+  // Shape 1: full export bundle. Require an exact format match AND a
+  // known version — silently accepting an unknown future version could
+  // cause data loss when a v2 bundle is imported by a v1 importer that
+  // doesn't understand new fields.
+  if (obj.format === EXPORT_FORMAT) {
+    if (obj.version !== EXPORT_VERSION) {
+      throw new Error(
+        `Unsupported export version ${
+          typeof obj.version === "number" ? obj.version : "(missing)"
+        }; this build expects version ${EXPORT_VERSION}.`,
+      );
+    }
+    const personas = obj.personas;
+    if (!personas || typeof personas !== "object") {
+      throw new Error("Bundle missing a 'personas' object.");
+    }
+    const state = sanitizePersonaShape(personas);
+    const privacy =
+      obj.privacy !== undefined ? parsePrivacy(obj.privacy) : null;
+    return {
+      state,
+      privacy,
+      source: "bundle",
+      personaCount: state.personas.length,
+    };
+  }
+
+  // Shape 2: bare PersonaState.
+  if (Array.isArray(obj.personas)) {
+    const state = sanitizePersonaShape(obj);
+    return {
+      state,
+      privacy: null,
+      source: "personaState",
+      personaCount: state.personas.length,
+    };
+  }
+
+  // Shape 3: bare VaultData. Tightened so a random object that happens
+  // to contain one tab key isn't silently accepted: forbid a `personas`
+  // key (would have been caught above), require EVERY present tab key
+  // to map to an object, and reject if no tab keys are present.
+  if ("personas" in obj) {
+    throw new Error(
+      "Unrecognized file: has a 'personas' key but it isn't an array.",
+    );
+  }
+  const presentTabs = VALID_TABS.filter((t) => t in obj);
+  if (presentTabs.length > 0) {
+    for (const t of presentTabs) {
+      const v = obj[t];
+      if (!v || typeof v !== "object" || Array.isArray(v)) {
+        throw new Error(
+          `Vault tab '${t}' must be an object of field → string values.`,
+        );
+      }
+    }
+    const data = mergeWithDefaults(obj as Partial<VaultData>);
+    const now = Date.now();
+    const persona: Persona = {
+      id: genPersonaId(),
+      name: "Imported",
+      data,
+      createdAt: now,
+      updatedAt: now,
+    };
+    return {
+      state: { personas: [persona], activePersonaId: persona.id },
+      privacy: null,
+      source: "vaultData",
+      personaCount: 1,
+    };
+  }
+
+  throw new Error(
+    "Unrecognized file. Expected a Universal Vault export, a personas object, or a vault-data object.",
+  );
+}
+
+/** Mirror of personas.ts's internal sanitizeState, scoped to the import
+ *  path. Throws (rather than falling back to a Default persona) so the
+ *  user gets a clear error when their file is malformed instead of a
+ *  silent overwrite with empty data. */
+function sanitizePersonaShape(raw: unknown): PersonaState {
+  if (!raw || typeof raw !== "object") {
+    throw new Error("Personas payload is not an object.");
+  }
+  const obj = raw as { personas?: unknown; activePersonaId?: unknown };
+  if (!Array.isArray(obj.personas) || obj.personas.length === 0) {
+    throw new Error("Personas payload has an empty 'personas' array.");
+  }
+  const personas: Persona[] = [];
+  for (const p of obj.personas) {
+    if (!p || typeof p !== "object") continue;
+    const cand = p as Partial<Persona>;
+    const id =
+      typeof cand.id === "string" && cand.id ? cand.id : genPersonaId();
+    const name =
+      (typeof cand.name === "string" ? cand.name.trim() : "") || "Imported";
+    const data = mergeWithDefaults(
+      (cand.data as Partial<VaultData> | undefined) ?? null,
+    );
+    const now = Date.now();
+    personas.push({
+      id,
+      name: name.slice(0, 60),
+      data,
+      createdAt: typeof cand.createdAt === "number" ? cand.createdAt : now,
+      updatedAt: typeof cand.updatedAt === "number" ? cand.updatedAt : now,
+    });
+  }
+  if (personas.length === 0) {
+    throw new Error("No valid personas found in 'personas' array.");
+  }
+  // De-duplicate ids — if two personas share an id (hand-edited file)
+  // re-issue ids on the duplicates so we don't crash the active-persona
+  // lookup downstream.
+  const seen = new Set<string>();
+  for (const p of personas) {
+    if (seen.has(p.id)) p.id = genPersonaId();
+    seen.add(p.id);
+  }
+  const want =
+    typeof obj.activePersonaId === "string" ? obj.activePersonaId : "";
+  const activePersonaId = personas.some((p) => p.id === want)
+    ? want
+    : personas[0].id;
+  return { personas, activePersonaId };
+}
+
+function triggerDownload(filename: string, json: string): void {
+  const blob = new Blob([json], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  // Defer cleanup so Firefox/Safari can complete the navigation.
+  setTimeout(() => {
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }, 0);
+}
+
+function DataPortabilityPanel() {
+  const [busy, setBusy] = useState(false);
+  const [info, setInfo] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [pendingImport, setPendingImport] = useState<ImportResult | null>(null);
+  const [pendingFileName, setPendingFileName] = useState<string>("");
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  async function handleExport() {
+    setError(null);
+    setInfo(null);
+    setBusy(true);
+    try {
+      const [personas, privacy] = await Promise.all([
+        loadPersonaState(),
+        loadPrivacySettings(),
+      ]);
+      const bundle: VaultExportBundle = {
+        format: EXPORT_FORMAT,
+        version: EXPORT_VERSION,
+        exportedAt: new Date().toISOString(),
+        personas,
+        privacy,
+      };
+      const stamp = new Date()
+        .toISOString()
+        .replace(/[:.]/g, "-")
+        .replace(/T/, "_")
+        .slice(0, 19);
+      triggerDownload(
+        `universal-vault-${stamp}.json`,
+        JSON.stringify(bundle, null, 2),
+      );
+      setInfo(
+        `Exported ${personas.personas.length} persona${
+          personas.personas.length === 1 ? "" : "s"
+        }.`,
+      );
+    } catch (err) {
+      setError(
+        `Export failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function pickFile() {
+    setError(null);
+    setInfo(null);
+    fileInputRef.current?.click();
+  }
+
+  function onFileSelected(e: React.ChangeEvent<HTMLInputElement>) {
+    setError(null);
+    setInfo(null);
+    setPendingImport(null);
+    const file = e.target.files?.[0];
+    // Reset the input so the user can re-pick the same file after a
+    // failed parse — without this, change events don't refire.
+    if (fileInputRef.current) fileInputRef.current.value = "";
+    if (!file) return;
+    if (file.size > 10 * 1024 * 1024) {
+      setError("File is larger than 10 MB — refusing to load.");
+      return;
+    }
+    const reader = new FileReader();
+    reader.onerror = () =>
+      setError("Could not read file — please try again.");
+    reader.onload = () => {
+      try {
+        const text = String(reader.result ?? "");
+        const json = JSON.parse(text) as unknown;
+        const parsed = parseImportFile(json);
+        setPendingImport(parsed);
+        setPendingFileName(file.name);
+      } catch (err) {
+        setError(
+          `Could not import: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
+    };
+    reader.readAsText(file);
+  }
+
+  async function confirmImport() {
+    if (!pendingImport) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await savePersonaState(pendingImport.state);
+      if (pendingImport.privacy) {
+        await savePrivacySettings(pendingImport.privacy);
+      }
+      setInfo(
+        `Imported ${pendingImport.personaCount} persona${
+          pendingImport.personaCount === 1 ? "" : "s"
+        } from ${pendingFileName}. Reloading…`,
+      );
+      setPendingImport(null);
+      // Reload so every panel (vault editor, privacy, popup state) picks
+      // up the new data from a clean mount. chrome.storage.onChanged
+      // would propagate too, but a reload guarantees no stale React
+      // state survives the overwrite.
+      setTimeout(() => window.location.reload(), 600);
+    } catch (err) {
+      setError(
+        `Could not save imported data: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+      setBusy(false);
+    }
+  }
+
+  function cancelImport() {
+    setPendingImport(null);
+    setPendingFileName("");
+    setError(null);
+    setInfo(null);
+  }
+
+  return (
+    <section className="bg-white rounded-2xl shadow-sm ring-1 ring-slate-200 p-6 space-y-6">
+      <div className="space-y-1">
+        <h2 className="text-xl font-semibold">Export / Import vault</h2>
+        <p className="text-sm text-slate-600">
+          Your data is yours. Download a complete backup of every persona and
+          your privacy settings, or restore from one. The file is plain JSON
+          — easy to read, version-control, or move between devices.
+        </p>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        {/* Export */}
+        <div className="rounded-xl border border-slate-200 p-4 space-y-3">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-800">Export</h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Download a <code className="bg-slate-100 px-1 rounded">.json</code>{" "}
+              file containing all personas, the active selection, and your
+              Privacy & Security settings.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={handleExport}
+            disabled={busy}
+            className="px-4 py-2 rounded-lg bg-slate-800 text-white text-sm font-medium hover:bg-slate-900 disabled:opacity-50 transition"
+          >
+            {busy ? "Working…" : "Download backup"}
+          </button>
+        </div>
+
+        {/* Import */}
+        <div className="rounded-xl border border-slate-200 p-4 space-y-3">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-800">Import</h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Replace your current vault with the contents of a backup file.
+              You'll see a confirmation before anything is overwritten.
+            </p>
+          </div>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="application/json,.json"
+            onChange={onFileSelected}
+            className="hidden"
+          />
+          <button
+            type="button"
+            onClick={pickFile}
+            disabled={busy}
+            className="px-4 py-2 rounded-lg border border-slate-300 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 transition"
+          >
+            Choose file…
+          </button>
+        </div>
+      </div>
+
+      {/* Confirmation card — appears between picking a valid file and the
+          irreversible overwrite. The user must click Replace to commit. */}
+      {pendingImport && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 space-y-3">
+          <div className="space-y-1">
+            <h3 className="text-sm font-semibold text-amber-900">
+              Confirm import — this overwrites your current vault
+            </h3>
+            <p className="text-xs text-amber-900/80">
+              File:{" "}
+              <code className="bg-white/60 px-1 rounded">
+                {pendingFileName}
+              </code>
+              <br />
+              Detected: {describeSource(pendingImport.source)} —{" "}
+              {pendingImport.personaCount} persona
+              {pendingImport.personaCount === 1 ? "" : "s"}
+              {pendingImport.privacy ? ", privacy settings included" : ""}.
+            </p>
+          </div>
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={confirmImport}
+              disabled={busy}
+              className="px-4 py-2 rounded-lg bg-rose-600 text-white text-sm font-medium hover:bg-rose-700 disabled:opacity-50 transition"
+            >
+              {busy ? "Replacing…" : "Replace my vault"}
+            </button>
+            <button
+              type="button"
+              onClick={cancelImport}
+              disabled={busy}
+              className="px-3 py-2 rounded-lg border border-slate-300 text-sm text-slate-700 hover:bg-white"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
+      {error && (
+        <div className="text-sm text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
+          {error}
+        </div>
+      )}
+      {info && !error && (
+        <div className="text-sm text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">
+          {info}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function describeSource(source: ImportResult["source"]): string {
+  switch (source) {
+    case "bundle":
+      return "Universal Vault backup";
+    case "personaState":
+      return "personas object";
+    case "vaultData":
+      return "single vault (legacy format, will be wrapped as one persona)";
+  }
 }
 
 // ---------------------------------------------------------------------------
