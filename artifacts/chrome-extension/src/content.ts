@@ -34,6 +34,14 @@ import {
   watchDealbreakers,
   type Dealbreakers,
 } from "@/lib/dealbreakers";
+import {
+  detectSuccessState,
+  extractConfirmationNumber,
+  pendingKey,
+  confirmedKey,
+  PENDING_TTL_MS,
+  type PendingConfirmation,
+} from "@/lib/post-submission";
 
 (() => {
   const W = window as unknown as { __uvContentLoaded?: boolean };
@@ -2425,6 +2433,10 @@ import {
       // a failing one must flip `dealbreakerBlocked` before any
       // auto-fill walks the new page's inputs.
       setTimeout(() => evaluateDealbreakers(), 250);
+      // SPA route changes are how Workday/Greenhouse reach their
+      // success page — re-scan for post-submission confirmation
+      // on every nav so we patch the row even without a full reload.
+      setTimeout(() => scanForPostSubmission(), 600);
       if (!autoFillEnabled) return;
       // Defer further so the new page's inputs have time to mount
       // AND the dealbreaker evaluation above has settled.
@@ -2681,6 +2693,11 @@ import {
     // correct `dealbreakerBlocked` value, and BEFORE the
     // `autoFillEnabled` block below can sweep the page.
     evaluateDealbreakers();
+    // Post-submission scan: if this page load is the ATS's Thank
+    // You / Application Received landing for a recently-tracked
+    // submission, patch the row with the scraped confirmation #.
+    // Defer slightly so SPA shells finish hydrating their text.
+    setTimeout(() => scanForPostSubmission(), 600);
     scanPage();
     // Outreach panel: shown only on jobs/rentals/startups pages, dismissed
     // per-host. Runs after scanPage so any DOM mutations from autofill
@@ -4074,6 +4091,162 @@ import {
     }
   }
 
+  // -------------------------------------------------------------
+  // Post-submission confirmation tracking — when the user lands on
+  // a "Thank You" / "Application Received" page after submitting,
+  // scrape the Application ID / Confirmation Number and PATCH it
+  // into the row we already inserted. The pending application id
+  // lives in sessionStorage keyed to the origin so a multi-step
+  // Workday redirect (submit -> intermediate -> success) preserves
+  // the correlation across full navigations.
+  // -------------------------------------------------------------
+
+  function persistPendingConfirmation(applicationId: string): void {
+    try {
+      const value: PendingConfirmation = {
+        applicationId,
+        recordedAt: Date.now(),
+        host: location.host,
+      };
+      sessionStorage.setItem(pendingKey(location.origin), JSON.stringify(value));
+    } catch {
+      // sessionStorage can throw on opaque-origin iframes or in
+      // privacy modes — non-fatal; we just lose the correlation.
+    }
+  }
+
+  function readPendingConfirmation(): PendingConfirmation | null {
+    try {
+      const raw = sessionStorage.getItem(pendingKey(location.origin));
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as PendingConfirmation;
+      if (
+        !parsed ||
+        typeof parsed.applicationId !== "string" ||
+        typeof parsed.recordedAt !== "number"
+      ) {
+        return null;
+      }
+      // Expire stale entries — a user who closes the success tab
+      // and comes back hours later should NOT have us patch the
+      // row with whatever happens to be on a later page.
+      if (Date.now() - parsed.recordedAt > PENDING_TTL_MS) {
+        sessionStorage.removeItem(pendingKey(location.origin));
+        return null;
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  function clearPendingConfirmation(): void {
+    try {
+      sessionStorage.removeItem(pendingKey(location.origin));
+    } catch {
+      // ignore
+    }
+  }
+
+  function isAlreadyConfirmed(applicationId: string): boolean {
+    try {
+      return sessionStorage.getItem(confirmedKey(applicationId)) !== null;
+    } catch {
+      return false;
+    }
+  }
+
+  let confirmationInFlight = false;
+
+  function markConfirmed(applicationId: string): void {
+    try {
+      sessionStorage.setItem(confirmedKey(applicationId), String(Date.now()));
+    } catch {
+      // ignore
+    }
+  }
+
+  /** Idempotent — safe to call from init, watchNavigation, and the
+   *  immediate post-submit timer. Privacy-gated. No-op when there's
+   *  no pending application id for this origin. */
+  function scanForPostSubmission(): void {
+    if (!privacyLoaded || extensionDisabled) return;
+    const pending = readPendingConfirmation();
+    if (!pending) return;
+    if (isAlreadyConfirmed(pending.applicationId)) return;
+    // Use a bounded body sample — DOM may be huge on SPA shells.
+    const bodyText =
+      (document.body?.innerText || document.body?.textContent || "").slice(
+        0,
+        20_000,
+      );
+    const signal = detectSuccessState(location.href, bodyText);
+    if (!signal.isSuccess) return;
+    const confirmation = extractConfirmationNumber(bodyText);
+    // In-flight latch — prevents a flurry of SPA DOM mutations on
+    // the success page (analytics, hydration) from firing N parallel
+    // background round-trips. We only persist the "confirmed"
+    // marker AFTER the background acks success, so a transient
+    // failure (service worker wake, network blip) leaves the
+    // pending entry intact and the next nav / scan can retry.
+    if (confirmationInFlight) return;
+    confirmationInFlight = true;
+    if (!chrome?.runtime?.sendMessage) {
+      confirmationInFlight = false;
+      return;
+    }
+    try {
+      chrome.runtime.sendMessage(
+        {
+          type: "RECORD_APPLICATION_CONFIRMATION",
+          applicationId: pending.applicationId,
+          confirmationNumber: confirmation ?? null,
+          successUrl: location.href,
+        },
+        (response: { ok?: boolean; error?: string; skipped?: string } | undefined) => {
+          confirmationInFlight = false;
+          const lastError = chrome.runtime.lastError;
+          if (lastError || !response?.ok) {
+            // Permanent skips (no row, missing config, bad payload)
+            // shouldn't be retried — clear pending so we don't keep
+            // re-scanning every SPA mutation forever.
+            const skip = response?.skipped;
+            if (
+              skip === "no-row" ||
+              skip === "no-supabase-config" ||
+              skip === "invalid-payload"
+            ) {
+              markConfirmed(pending.applicationId);
+              clearPendingConfirmation();
+            }
+            // Otherwise: leave pending in place so the next SPA nav
+            // / page-load retries. PENDING_TTL_MS bounds the retry
+            // window naturally.
+            console.warn(
+              "[Universal Vault] confirmation patch failed:",
+              lastError?.message || response?.error,
+            );
+            return;
+          }
+          // Success — persist the dedupe marker and drop the pending
+          // entry so subsequent navigations on this origin don't
+          // re-fire (e.g. the user clicks back to the listing).
+          markConfirmed(pending.applicationId);
+          clearPendingConfirmation();
+          // Re-check privacy after the async round-trip — same
+          // reasoning as the RECORD_APPLICATION success path.
+          if (extensionDisabled) return;
+          if (confirmation) {
+            showApplicationTrackedToast(`Confirmation: ${confirmation}`);
+          }
+        },
+      );
+    } catch (err) {
+      confirmationInFlight = false;
+      console.warn("[Universal Vault] confirmation sendMessage failed:", err);
+    }
+  }
+
   function handleSubmissionDetected(): void {
     if (submissionInFlight) return;
     // Telemetry — including company-name extraction and sending to the
@@ -4111,7 +4284,7 @@ import {
           url: location.href,
           pageTitle: document.title,
         },
-        (response: { ok?: boolean; error?: string; skipped?: string } | undefined) => {
+        (response: { ok?: boolean; id?: string; error?: string; skipped?: string } | undefined) => {
           submissionInFlight = false;
           const lastError = chrome.runtime.lastError;
           if (lastError || !response?.ok) {
@@ -4137,6 +4310,17 @@ import {
           // trip, and a toast injected after that would be a leak.
           if (extensionDisabled) return;
           showApplicationTrackedToast(companyName);
+          // Persist the freshly-inserted application id so a
+          // subsequent navigation to the ATS's "Thank You" page
+          // (Workday/Lever/Greenhouse all redirect) can correlate
+          // the scraped Confirmation Number back to this row.
+          if (response?.id) {
+            persistPendingConfirmation(response.id);
+            // Run the post-submission scan immediately too — Lever
+            // and a few SPAs swap the DOM in place WITHOUT a URL
+            // change, so the post-submission detector needs a tick.
+            setTimeout(() => scanForPostSubmission(), 800);
+          }
         },
       );
     } catch (err) {
