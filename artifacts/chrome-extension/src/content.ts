@@ -26,6 +26,14 @@ import {
   type PrivacySettings,
   type SensitiveCategory,
 } from "@/lib/privacy";
+import {
+  DEFAULT_DEALBREAKERS,
+  evaluateDealbreakers as evaluateDealbreakersPure,
+  describeViolations,
+  loadDealbreakers,
+  watchDealbreakers,
+  type Dealbreakers,
+} from "@/lib/dealbreakers";
 
 (() => {
   const W = window as unknown as { __uvContentLoaded?: boolean };
@@ -985,6 +993,11 @@ import {
       .then(async () => {
         if (!input.isConnected) return;
         if (extensionDisabled) return;
+        // Hard-block at the single autofill chokepoint: anything the
+        // user enqueued before the dealbreaker check resolved (or
+        // before an SPA route change tripped the block) must NOT
+        // execute against a job page that violates their preferences.
+        if (dealbreakerBlocked) return;
         const sens = getSensitiveCategory(input);
         if (sens && excludedSensitive.has(sens)) return;
         // Don't trample a value the user (or an earlier queue task)
@@ -1240,7 +1253,7 @@ import {
       // have to re-click the button on every step. Routed through the
       // shared queue so newly-discovered fields type one at a time,
       // even when several mount at once.
-      if (autoFillEnabled && !el.value) {
+      if (autoFillEnabled && !el.value && !dealbreakerBlocked) {
         enqueueAutoFill(el, value);
       }
 
@@ -1870,6 +1883,10 @@ import {
     // the privacy setting must not leak UI for blacklisted hosts or
     // newly-excluded sensitive fields.
     if (isPrivacyBlockedForInput(input)) return;
+    // Dealbreaker hard-block: when the current job page violates the
+    // user's dealbreakers, we never offer to autofill it. The banner
+    // makes the reason visible; the suppressed button is the action.
+    if (dealbreakerBlocked) return;
     cancelHide();
     activeInput = input;
     activeMatch = match;
@@ -2369,6 +2386,9 @@ import {
   function autoFillAllMatched(): number {
     if (extensionDisabled) return 0;
     if (!autoFillEnabled) return 0;
+    // Mirror the per-field gate at the bulk entry point so we don't
+    // even walk the DOM when the page is blocked.
+    if (dealbreakerBlocked) return 0;
     const roots: Array<Document | ShadowRoot> = [document];
     managedRoots.forEach((_entry, root) => {
       if (!roots.includes(root)) roots.push(root);
@@ -2400,9 +2420,15 @@ import {
    *  navigation tick is more reliable for "Next" button transitions. */
   function watchNavigation(): void {
     const sweep = () => {
+      // Re-evaluate dealbreakers BEFORE the first auto-fill sweep —
+      // ordering matters: a route change from a passing job page to
+      // a failing one must flip `dealbreakerBlocked` before any
+      // auto-fill walks the new page's inputs.
+      setTimeout(() => evaluateDealbreakers(), 250);
       if (!autoFillEnabled) return;
-      // Defer so the new page's inputs have time to mount.
-      setTimeout(() => autoFillAllMatched(), 350);
+      // Defer further so the new page's inputs have time to mount
+      // AND the dealbreaker evaluation above has settled.
+      setTimeout(() => autoFillAllMatched(), 500);
       setTimeout(() => autoFillAllMatched(), 1200);
     };
     window.addEventListener("popstate", sweep);
@@ -2602,6 +2628,11 @@ import {
           // running in the background SW will land on a no-op render
           // path because we null out the body el here.
           teardownOutreachPanel();
+          // Same reasoning for the dealbreaker banner: a host the
+          // user just blacklisted must not retain any visible
+          // extension UI, including the warning chrome.
+          teardownDealbreakerBanner();
+          dealbreakerBlocked = false;
         } catch {
           // ignore — hiding is best-effort
         }
@@ -2612,6 +2643,9 @@ import {
       // newly-excluded fields stop showing UI and newly-included fields
       // start showing it.
       resetProcessing();
+      // Re-check dealbreakers — a host that was un-blacklisted
+      // might now need its banner restored.
+      evaluateDealbreakers();
       scanPage();
       if (flipped && autoFillEnabled) autoFillAllMatched();
     });
@@ -2635,10 +2669,18 @@ import {
       loadVault(),
       loadCustomQAIntoCache(),
       loadAutoFillFlag(),
+      loadDealbreakers().then((next) => {
+        dealbreakerPrefs = next;
+      }),
     ]);
     injectStyles();
     buildButton();
     buildAiButton();
+    // Evaluate dealbreakers BEFORE scanPage so the per-field
+    // `enqueueAutoFill` decisions inside processInput see the
+    // correct `dealbreakerBlocked` value, and BEFORE the
+    // `autoFillEnabled` block below can sweep the page.
+    evaluateDealbreakers();
     scanPage();
     // Outreach panel: shown only on jobs/rentals/startups pages, dismissed
     // per-host. Runs after scanPage so any DOM mutations from autofill
@@ -2653,6 +2695,7 @@ import {
     watchDom();
     watchStorage();
     watchPrivacy();
+    watchDealbreakerPrefs();
     watchNavigation();
     watchCustomQA((pairs) => {
       customQAPairs = pairs;
@@ -3794,6 +3837,151 @@ import {
   }
 
   let submissionInFlight = false;
+
+  // -------------------------------------------------------------
+  // Dealbreakers — global user prefs (min salary, remote-only,
+  // sponsorship-required) evaluated against the current job page.
+  // When violated we (1) inject a top-of-page red banner and
+  // (2) hard-block the autofill button. Both are scoped to job
+  // pages and wrapped in the same privacy gate as everything else.
+  // -------------------------------------------------------------
+  let dealbreakerPrefs: Dealbreakers = DEFAULT_DEALBREAKERS;
+  let dealbreakerBlocked = false;
+  let dealbreakerBannerHost: HTMLDivElement | null = null;
+
+  function teardownDealbreakerBanner(): void {
+    if (!dealbreakerBannerHost) return;
+    try {
+      dealbreakerBannerHost.remove();
+    } catch {
+      // ignore
+    }
+    dealbreakerBannerHost = null;
+  }
+
+  function showDealbreakerBanner(reason: string): void {
+    teardownDealbreakerBanner();
+    try {
+      const host = document.createElement("div");
+      host.style.cssText =
+        "all: initial; position: fixed; top: 0; left: 0; right: 0; z-index: 2147483646;";
+      const root = host.attachShadow({ mode: "closed" });
+      root.innerHTML = `
+        <style>
+          @keyframes uv-banner-in { from { transform: translateY(-100%); opacity: 0 } to { transform: none; opacity: 1 } }
+          .b {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: linear-gradient(180deg, hsl(0 75% 45%) 0%, hsl(0 75% 38%) 100%);
+            color: #fff;
+            padding: 10px 16px;
+            display: flex; align-items: center; gap: 12px;
+            box-shadow: 0 6px 24px -8px rgba(220,38,38,.55), 0 0 0 1px rgba(0,0,0,.2);
+            border-bottom: 1px solid rgba(0,0,0,.25);
+            animation: uv-banner-in 240ms cubic-bezier(.16,1,.3,1);
+            font-size: 13px; line-height: 1.4;
+          }
+          .icon { width: 22px; height: 22px; flex-shrink: 0; display: inline-flex;
+                  align-items: center; justify-content: center; border-radius: 50%;
+                  background: rgba(255,255,255,.18); }
+          .body { flex: 1; min-width: 0; }
+          .title { font-weight: 700; letter-spacing: .01em; }
+          .desc { opacity: .92; font-size: 12px; margin-top: 1px;
+                  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+          .close {
+            all: unset; cursor: pointer;
+            width: 24px; height: 24px; border-radius: 6px; flex-shrink: 0;
+            display: inline-flex; align-items: center; justify-content: center;
+            color: rgba(255,255,255,.85);
+          }
+          .close:hover { background: rgba(0,0,0,.18); color: #fff; }
+        </style>
+        <div class="b" role="alert" aria-live="assertive">
+          <span class="icon">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+          </span>
+          <div class="body">
+            <div class="title">This job does not meet your dealbreakers</div>
+            <div class="desc"></div>
+          </div>
+          <button class="close" type="button" aria-label="Dismiss">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+          </button>
+        </div>
+      `;
+      // Set reason via textContent (no HTML injection from page text).
+      const desc = root.querySelector(".desc");
+      if (desc) desc.textContent = reason;
+      const target = document.documentElement || document.body;
+      if (!target) return;
+      target.appendChild(host);
+      dealbreakerBannerHost = host;
+      root
+        .querySelector(".close")
+        ?.addEventListener("click", () => teardownDealbreakerBanner());
+    } catch (err) {
+      console.warn("[Universal Vault] dealbreaker banner failed:", err);
+    }
+  }
+
+  /** Re-scrapes the current page and updates `dealbreakerBlocked` +
+   *  the on-page banner. Idempotent and safe to call from init,
+   *  watchPrivacy re-scan, watchDealbreakers (prefs changed), and
+   *  watchNavigation (SPA route change). Caller must privacy-gate. */
+  function evaluateDealbreakers(): void {
+    if (extensionDisabled) {
+      dealbreakerBlocked = false;
+      teardownDealbreakerBanner();
+      return;
+    }
+    let scraped: ScrapedPage;
+    try {
+      scraped = scrapePage();
+    } catch {
+      return;
+    }
+    if (scraped.category !== "jobs") {
+      // Banner / block only apply to job pages — clear any stale state
+      // from a prior SPA route that *was* a job page.
+      dealbreakerBlocked = false;
+      teardownDealbreakerBanner();
+      return;
+    }
+    const violations = evaluateDealbreakersPure(
+      {
+        salaryMax: scraped.salary?.max,
+        remote: scraped.remote,
+        // Either explicit "no sponsorship" or "must already be authorized"
+        // counts as a sponsorship dealbreaker — both mean the user can't
+        // get sponsored here.
+        noSponsorship:
+          scraped.noVisaSponsorship === true || scraped.requiresUSAuth === true,
+      },
+      dealbreakerPrefs,
+    );
+    if (violations.length === 0) {
+      dealbreakerBlocked = false;
+      teardownDealbreakerBanner();
+      // Re-show autofill UI on any currently-focused field.
+      if (containerEl) containerEl.removeAttribute("data-blocked");
+      return;
+    }
+    dealbreakerBlocked = true;
+    // Hide any currently-visible autofill bubble immediately.
+    if (containerEl) {
+      containerEl.removeAttribute("data-visible");
+      containerEl.dataset.blocked = "true";
+    }
+    if (aiContainerEl) aiContainerEl.removeAttribute("data-visible");
+    showDealbreakerBanner(describeViolations(violations, dealbreakerPrefs));
+  }
+
+  function watchDealbreakerPrefs(): void {
+    watchDealbreakers((next) => {
+      dealbreakerPrefs = next;
+      // Privacy gate is checked inside evaluateDealbreakers().
+      evaluateDealbreakers();
+    });
+  }
 
   /**
    * One-shot, closed-shadow-DOM toast for "Application tracked".

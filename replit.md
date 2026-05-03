@@ -30,6 +30,7 @@ pnpm workspace monorepo using TypeScript. Contains a Chrome Extension (Manifest 
 - **Build output**: `dist/` — load this folder as an unpacked Chrome Extension
 - **Shared modules**:
   - `src/lib/vault.ts` — vault types, storage helpers (`loadFromStorage`/`saveToStorage`/`watchStorage`), and `mergeParsedIntoVault` merger
+  - `src/lib/dealbreakers.ts` — user dealbreaker prefs (min salary, remote-only, sponsorship-required) stored at `universal_vault_dealbreakers` separate from the vault; pure `evaluateDealbreakers()` returns violations consumed by the content script to render a top red banner and hard-block all autofill paths (`enqueueAutoFill`, `autoFillAllMatched`, `processInput`, `showButton`)
   - `src/lib/pdf.ts` — pdf.js text extraction (lazy-loaded by DocumentParser to keep popup bundle small)
   - `src/lib/vault-parser.ts` — calls the Supabase Edge Function `parse-document`
   - `src/components/DocumentParser.tsx` — drag-drop PDF importer mounted in the popup
