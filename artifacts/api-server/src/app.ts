@@ -25,7 +25,16 @@ app.use(
     },
   }),
 );
-app.use(cors());
+// CORS: extension popups send chrome-extension:// origins, which are
+// allowed here. The mass-submit API is additionally protected by a
+// bearer token (MASS_SUBMIT_TOKEN) — see lib/security.ts. If the token
+// is set, broad CORS is harmless; if it isn't, the operator was warned.
+app.use(
+  cors({
+    origin: (origin, cb) => cb(null, true),
+    credentials: false,
+  }),
+);
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
